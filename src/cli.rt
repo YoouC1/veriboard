@@ -1,0 +1,859 @@
+//! Command-line interface: build, validate, render, export, variants, mcp,
+//! spec, blocks, inspect, prove, version.
+
+use crate::engine::blocks_builtin::{builtin_block, builtin_block_names};
+use crate::engine::fab::{fab_names, list_fab_profiles};
+use crate::engine::variants::explore_variants;
+use crate::export::assembly::{bom_csv, cpl_csv};
+use crate::export::excellon::excellon_files;
+use crate::export::gerber::gerber_files;
+use crate::export::kicad::kicad_pcb;
+use crate::json::{to_string, to_string_pretty, Json};
+use crate::kernel::selfcheck::run_selfcheck;
+use crate::model::*;
+use crate::pipeline::{compile_path, compile_source, CompileOpts, CompileResult};
+use crate::render::svg::render_svg;
+use crate::render::{png::render_png, RenderOpts};
+use crate::spec::{skill_md, spec_text};
+use std::time::Instant;
+
+
+fn write_stdout_bytes(bytes: &[u8]) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    if let Err(e) = handle.write_all(bytes) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+    }
+}
+
+macro_rules! out_ln {
+    ($($arg:tt)*) => {{
+        let mut s = format!($($arg)*);
+        s.push('\n');
+        write_stdout_bytes(s.as_bytes());
+    }};
+}
+
+macro_rules! out_str {
+    ($($arg:tt)*) => {{
+        let s = format!($($arg)*);
+        write_stdout_bytes(s.as_bytes());
+    }};
+}
+
+pub fn usage() -> String {
+    let mut s = String::new();
+    s.push_str("veriboard 0.1.0 - formally verified AI-native PCB engine\n");
+    s.push_str("usage:\n");
+    s.push_str("  veriboard build <file.vb> [--out DIR] [--json] [--fab P] [--theme T] [--png-size WxH] [--no-png] [--side top|bottom|both]\n");
+    s.push_str("  veriboard validate <file.vb> [--json] [--fab P]\n");
+    s.push_str("  veriboard render <file.vb> --out FILE.svg|.png [--theme T] [--width N] [--height N] [--side top|bottom]\n");
+    s.push_str("  veriboard export <file.vb> --out DIR [--format all|gerber|excellon|bom|cpl|kicad|svg|png|cert]\n");
+    s.push_str("  veriboard variants <file.vb> [--count N] [--seed S] [--json] [--out DIR]\n");
+    s.push_str("  veriboard mcp\n");
+    s.push_str("  veriboard spec | blocks [--json] | inspect <block|file.vb> [--json] | prove [--json] | version | help\n");
+    s
+}
+
+fn um_json(nm: i64) -> Json {
+    Json::n(nm as f64 / 1000.0)
+}
+
+pub fn diag_to_json(d: &Diag) -> Json {
+    let mut items: Vec<(String, Json)> = Vec::new();
+    items.push(("code".to_string(), Json::s(&d.code)));
+    items.push(("theorem".to_string(), Json::s(&d.theorem)));
+    items.push(("severity".to_string(), Json::s(&d.severity)));
+    items.push(("message".to_string(), Json::s(&d.message)));
+    if let Some(l) = &d.layer {
+        items.push(("layer".to_string(), Json::s(l)));
+    }
+    if let Some(n) = &d.net_a {
+        items.push(("net_a".to_string(), Json::s(n)));
+    }
+    if let Some(n) = &d.net_b {
+        items.push(("net_b".to_string(), Json::s(n)));
+    }
+    if let Some(p) = d.at {
+        items.push(("at_um".to_string(), Json::arr(vec![um_json(p.x), um_json(p.y)])));
+    }
+    if let Some(a) = d.actual_nm {
+        items.push(("actual_um".to_string(), um_json(a)));
+    }
+    if let Some(r) = d.required_nm {
+        items.push(("required_um".to_string(), um_json(r)));
+    }
+    if let Some(sp) = &d.span {
+        if sp.is_some() {
+            items.push((
+                "span".to_string(),
+                Json::obj(vec![
+                    ("file", Json::s(&sp.file)),
+                    ("line", Json::i(sp.line as i64)),
+                    ("col", Json::i(sp.col as i64)),
+                    ("len", Json::i(sp.len as i64)),
+                ]),
+            ));
+        }
+    }
+    if let Some(f) = &d.fix {
+        items.push(("fix_suggestion".to_string(), Json::s(f)));
+    }
+    for (k, v) in &d.extra {
+        items.push((k.clone(), Json::s(v)));
+    }
+    Json::Obj(items)
+}
+
+pub fn report_to_json(res: &CompileResult) -> Json {
+    let mut diags: Vec<Json> = Vec::new();
+    for d in &res.diags {
+        diags.push(diag_to_json(d));
+    }
+    let mut th: Vec<Json> = Vec::new();
+    for t in &res.report.theorems {
+        th.push(Json::obj(vec![
+            ("id", Json::s(&t.id)),
+            ("title", Json::s(&t.title)),
+            ("status", Json::s(&t.status)),
+            ("obligations", Json::i(t.obligations as i64)),
+            ("violations", Json::i(t.violations as i64)),
+            ("method", Json::s(&t.method)),
+        ]));
+    }
+    let mut items: Vec<(String, Json)> = Vec::new();
+    items.push(("ok".to_string(), Json::b(res.report.ok)));
+    items.push(("result".to_string(), Json::s(if res.report.ok { "PROVED" } else { "FAILED" })));
+    items.push(("violations".to_string(), Json::i(res.report.error_count() as i64)));
+    items.push(("diagnostics".to_string(), Json::Arr(diags)));
+    items.push(("theorems".to_string(), Json::Arr(th)));
+    if let Some(b) = &res.board {
+        items.push((
+            "counts".to_string(),
+            Json::obj(vec![
+                ("components", Json::i(b.metrics.components as i64)),
+                ("pads", Json::i(b.metrics.pads as i64)),
+                ("nets", Json::i(b.metrics.nets as i64)),
+                ("traces", Json::i(b.metrics.traces as i64)),
+                ("vias", Json::i(b.metrics.vias as i64)),
+                ("pours", Json::i(b.metrics.pours as i64)),
+                ("holes", Json::i(b.metrics.holes as i64)),
+                ("copper_primitives", Json::i(b.metrics.copper_primitives as i64)),
+            ]),
+        ));
+        items.push((
+            "metrics".to_string(),
+            Json::obj(vec![
+                ("board_area_mm2", Json::n(b.metrics.board_area_mm2_x100 as f64 / 100.0)),
+                ("total_trace_length_mm", Json::n(b.metrics.total_trace_len_nm as f64 / 1_000_000.0)),
+                ("min_clearance_um", Json::n(b.metrics.min_clearance_nm as f64 / 1000.0)),
+                ("min_ampacity_margin_pct", Json::i(b.metrics.min_ampacity_margin_pct)),
+                ("drc_pairs_checked", Json::i(b.metrics.drc_pairs_checked as i64)),
+                ("compile_ms", Json::n(b.metrics.compile_ms_x100 as f64 / 100.0)),
+                ("verify_ms", Json::n(b.metrics.verify_ms_x100 as f64 / 100.0)),
+            ]),
+        ));
+    }
+    items.push(("elapsed_ms".to_string(), Json::n(res.elapsed_ms_x100 as f64 / 100.0)));
+    match crate::json::parse(&res.cert_json) {
+        Ok(c) => items.push(("certificate".to_string(), c)),
+        Err(_) => items.push(("certificate".to_string(), Json::s(&res.cert_json))),
+    }
+    Json::Obj(items)
+}
+
+pub fn print_human(res: &CompileResult, name: &str) {
+    if res.report.ok {
+        if let Some(b) = &res.board {
+            out_ln!(
+                "PROVED {}: 0 DRC / 0 ERC / 0 LVS / 0 DFM | {} parts, {} nets, {} traces, {} vias, {} pours | {:.1} ms",
+                name,
+                b.metrics.components,
+                b.metrics.nets,
+                b.metrics.traces,
+                b.metrics.vias,
+                b.metrics.pours,
+                res.elapsed_ms_x100 as f64 / 100.0
+            );
+        } else {
+            out_ln!("PROVED {}", name);
+        }
+        return;
+    }
+    out_ln!("FAILED {}: {} violation(s)", name, res.report.error_count());
+    for d in &res.diags {
+        let at = match d.at {
+            Some(p) => format!(" at ({}, {}) mm", format_mm(p.x), format_mm(p.y)),
+            None => String::new(),
+        };
+        let span = match &d.span {
+            Some(s) if s.is_some() => format!(" [{}:{}:{}]", s.file, s.line, s.col),
+            _ => String::new(),
+        };
+        out_ln!("  {} {}{}{}: {}", d.code, d.theorem, at, span, d.message);
+        if let Some(f) = &d.fix {
+            out_ln!("    fix: {}", f);
+        }
+    }
+}
+
+fn arg_value(args: &[String], key: &str) -> Option<String> {
+    let mut i = 0usize;
+    while i + 1 < args.len() {
+        if args[i] == key {
+            return Some(args[i + 1].clone());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_flag(args: &[String], key: &str) -> bool {
+    args.iter().any(|a| a == key)
+}
+
+fn positional(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a.starts_with("--") {
+            // flags with values
+            let takes_value = matches!(
+                a.as_str(),
+                "--out" | "--fab" | "--theme" | "--width" | "--height" | "--side" | "--png-size" | "--count" | "--seed" | "--format" | "--blocks-dir" | "--set" | "--dump-net"
+            );
+            if takes_value {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    out
+}
+
+fn opts_from_args(args: &[String]) -> CompileOpts {
+    let mut o = CompileOpts::default_opts();
+    if let Some(f) = arg_value(args, "--fab") {
+        o.fab_override = Some(f);
+    }
+    if let Some(b) = arg_value(args, "--blocks-dir") {
+        o.blocks_dir = b;
+    }
+    o
+}
+
+fn parse_size(s: &str) -> Option<(u32, u32)> {
+    let mut it = s.split('x');
+    let w = it.next()?.parse::<u32>().ok()?;
+    let h = it.next()?.parse::<u32>().ok()?;
+    if w < 64 || h < 64 || w > 4096 || h > 4096 {
+        return None;
+    }
+    Some((w, h))
+}
+
+pub struct ExportOutputs {
+    pub files: Vec<(String, usize)>,
+    pub export_ms_x100: i64,
+    pub render_ms_x100: i64,
+}
+
+pub fn export_all(board: &Board, out_dir: &str, theme: &str, png_size: (u32, u32), do_png: bool, side_both: bool) -> ExportOutputs {
+    let t0 = Instant::now();
+    let mut files: Vec<(String, usize)> = Vec::new();
+    let base = out_dir.trim_end_matches('/').to_string();
+    let _ = std::fs::create_dir_all(&base);
+    let gdir = format!("{}/gerber", base);
+    let _ = std::fs::create_dir_all(&gdir);
+    for (name, content) in gerber_files(board) {
+        let _ = std::fs::write(format!("{}/{}", gdir, name), content.as_bytes());
+        files.push((format!("gerber/{}", name), content.len()));
+    }
+    for (name, content) in excellon_files(board) {
+        let _ = std::fs::write(format!("{}/{}", gdir, name), content.as_bytes());
+        files.push((format!("gerber/{}", name), content.len()));
+    }
+    let bom = bom_csv(board);
+    let _ = std::fs::write(format!("{}/BOM.csv", base), bom.as_bytes());
+    files.push(("BOM.csv".to_string(), bom.len()));
+    let cpl = cpl_csv(board);
+    let _ = std::fs::write(format!("{}/CPL.csv", base), cpl.as_bytes());
+    files.push(("CPL.csv".to_string(), cpl.len()));
+    let kicad = kicad_pcb(board);
+    let _ = std::fs::write(format!("{}/{}.kicad_pcb", base, board.name), kicad.as_bytes());
+    files.push((format!("{}.kicad_pcb", board.name), kicad.len()));
+    let export_ms = t0.elapsed().as_micros() as i64 / 10;
+
+    let tr = Instant::now();
+    let mut sides: Vec<Side> = vec![Side::Top];
+    if side_both {
+        sides.push(Side::Bottom);
+    }
+    for side in sides {
+        let mut ro = RenderOpts::default_for(side);
+        ro.width = png_size.0;
+        ro.height = png_size.1;
+        ro.theme = theme.to_string();
+        let tag = if side == Side::Top { "top" } else { "bottom" };
+        let svg = render_svg(board, &ro);
+        let _ = std::fs::write(format!("{}/{}.svg", base, tag), svg.as_bytes());
+        files.push((format!("{}.svg", tag), svg.len()));
+        if do_png {
+            let png = render_png(board, &ro);
+            let _ = std::fs::write(format!("{}/{}.png", base, tag), &png);
+            files.push((format!("{}.png", tag), png.len()));
+        }
+    }
+    let render_ms = tr.elapsed().as_micros() as i64 / 10;
+    ExportOutputs { files, export_ms_x100: export_ms, render_ms_x100: render_ms }
+}
+
+fn cmd_validate(args: &[String]) -> i32 {
+    let pos = positional(args);
+    let file = match pos.first() {
+        Some(f) => f.clone(),
+        None => {
+            eprintln!("veriboard validate: missing <file.vb>");
+            return 2;
+        }
+    };
+    let opts = opts_from_args(args);
+    let res = compile_path(&file, &opts);
+    let name = res.sng.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| file.clone());
+    if has_flag(args, "--json") {
+        out_ln!("{}", to_string_pretty(&report_to_json(&res)));
+    } else {
+        print_human(&res, &name);
+    }
+    if let Some(nm) = arg_value(args, "--dump-net") {
+        if let Some(b) = &res.board {
+            for (i, c) in b.copper.iter().enumerate() {
+                if b.net_name(c.net) == nm {
+                    let ct = match &c.shape { crate::kernel::geom::Shape::Circle { c, .. } => *c, crate::kernel::geom::Shape::Capsule { a, b, .. } => crate::kernel::geom::pt((a.x + b.x) / 2, (a.y + b.y) / 2), crate::kernel::geom::Shape::Rect { c, .. } => *c, crate::kernel::geom::Shape::Poly { pts } => pts.first().copied().unwrap_or(crate::kernel::geom::pt(0, 0)) };
+                    out_ln!("C{} {:?} net={} lm={:02x} at=({:.3},{:.3}) aabb=({:.3},{:.3})-({:.3},{:.3})", i, c.kind, b.net_name(c.net), c.layer_mask, ct.x as f64/1e6, ct.y as f64/1e6, c.aabb.min_x as f64/1e6, c.aabb.min_y as f64/1e6, c.aabb.max_x as f64/1e6, c.aabb.max_y as f64/1e6);
+                }
+            }
+        }
+    }
+    if has_flag(args, "--debug-lvs") {
+        if let Some(b) = &res.board {
+            let boxes: Vec<crate::kernel::geom::Aabb> = b.copper.iter().map(|c| c.aabb).collect();
+            let pairs = crate::kernel::sweep::sweep_pairs(&boxes);
+            for (i, c) in b.copper.iter().enumerate() {
+                if let crate::model::CopperKind::Pad(pi) = c.kind {
+                    if b.net_name(c.net) == "VBUS" {
+                        let ct = match &c.shape { crate::kernel::geom::Shape::Circle { c, .. } => *c, crate::kernel::geom::Shape::Capsule { a, b, .. } => crate::kernel::geom::pt((a.x + b.x) / 2, (a.y + b.y) / 2), crate::kernel::geom::Shape::Rect { c, .. } => *c, crate::kernel::geom::Shape::Poly { pts } => pts.first().copied().unwrap_or(crate::kernel::geom::pt(0, 0)) };
+                        let mut cnt = 0usize;
+                        let mut hits = 0usize;
+                        for &(a, bb) in &pairs {
+                            if a == i || bb == i {
+                                let o = if a == i { bb } else { a };
+                                if b.copper[o].net == c.net {
+                                    cnt += 1;
+                                    if crate::kernel::geom::shape_intersects(&c.shape, &b.copper[o].shape) { hits += 1; }
+                                }
+                            }
+                        }
+                        out_ln!("PAD {} at ({:.3},{:.3}) same-net pairs={} intersect={}", pi, ct.x as f64/1e6, ct.y as f64/1e6, cnt, hits);
+                    }
+                }
+            }
+        }
+    }
+    if has_flag(args, "--dump-silk") {
+        if let Some(b) = &res.board {
+            for (i, sk) in b.silk.iter().enumerate() {
+                out_ln!("S{} {:?} ({:.3},{:.3})->({:.3},{:.3}) w={:.3}", i, sk.side, sk.a.x as f64/1e6, sk.a.y as f64/1e6, sk.b.x as f64/1e6, sk.b.y as f64/1e6, sk.width as f64/1e6);
+            }
+        }
+    }
+    if res.report.ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_build(args: &[String]) -> i32 {
+    let pos = positional(args);
+    let file = match pos.first() {
+        Some(f) => f.clone(),
+        None => {
+            eprintln!("veriboard build: missing <file.vb>");
+            return 2;
+        }
+    };
+    let opts = opts_from_args(args);
+    let res = compile_path(&file, &opts);
+    let name = res.sng.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "board".to_string());
+    let out_dir = arg_value(args, "--out").unwrap_or_else(|| format!("dist/{}", name));
+    let theme = arg_value(args, "--theme").unwrap_or_else(|| res.board.as_ref().map(|b| b.soldermask.clone()).unwrap_or_else(|| "green".to_string()));
+    let png_size = arg_value(args, "--png-size").and_then(|s| parse_size(&s)).unwrap_or((900, 630));
+    let do_png = !has_flag(args, "--no-png");
+    let side_both = arg_value(args, "--side").map(|s| s == "both").unwrap_or(true);
+    let mut outputs: Vec<(String, usize)> = Vec::new();
+    let mut export_ms = 0i64;
+    let mut render_ms = 0i64;
+    if res.report.ok {
+        if let Some(board) = &res.board {
+            if let Err(e) = std::fs::create_dir_all(&out_dir) {
+                eprintln!("veriboard build: failed to create {}: {}", out_dir, e);
+                return 1;
+            }
+            let cert_path = format!("{}/{}.cert.json", out_dir, board.name);
+            if let Err(e) = std::fs::write(&cert_path, res.cert_json.as_bytes()) {
+                eprintln!("veriboard build: failed to write {}: {}", cert_path, e);
+                return 1;
+            }
+            outputs.push((format!("{}.cert.json", board.name), res.cert_json.len()));
+            let eo = export_all(board, &out_dir, &theme, png_size, do_png, side_both);
+            outputs.extend(eo.files);
+            export_ms = eo.export_ms_x100;
+            render_ms = eo.render_ms_x100;
+        }
+    }
+    if has_flag(args, "--json") {
+        let mut j = report_to_json(&res);
+        if let Json::Obj(items) = &mut j {
+            items.push((
+                "outputs".to_string(),
+                Json::Arr(outputs.iter().map(|(p, n)| Json::obj(vec![("path", Json::s(p)), ("bytes", Json::i(*n as i64))])).collect()),
+            ));
+            items.push(("out_dir".to_string(), Json::s(&out_dir)));
+            items.push(("export_ms".to_string(), Json::n(export_ms as f64 / 100.0)));
+            items.push(("render_ms".to_string(), Json::n(render_ms as f64 / 100.0)));
+        }
+        out_ln!("{}", to_string_pretty(&j));
+    } else {
+        print_human(&res, &name);
+        if res.report.ok {
+            out_ln!("  out: {} ({} files, export {:.1} ms, render {:.1} ms)", out_dir, outputs.len(), export_ms as f64 / 100.0, render_ms as f64 / 100.0);
+        }
+    }
+    if res.report.ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_render(args: &[String]) -> i32 {
+    let pos = positional(args);
+    let file = match pos.first() {
+        Some(f) => f.clone(),
+        None => {
+            eprintln!("veriboard render: missing <file.vb>");
+            return 2;
+        }
+    };
+    let out = match arg_value(args, "--out") {
+        Some(o) => o,
+        None => {
+            eprintln!("veriboard render: missing --out FILE.svg|.png");
+            return 2;
+        }
+    };
+    let opts = opts_from_args(args);
+    let res = compile_path(&file, &opts);
+    if !res.report.ok {
+        if has_flag(args, "--json") {
+            out_ln!("{}", to_string_pretty(&report_to_json(&res)));
+        } else {
+            print_human(&res, &file);
+        }
+        return 1;
+    }
+    let board = match &res.board {
+        Some(b) => b,
+        None => return 1,
+    };
+    let mut ro = RenderOpts::default_for(arg_value(args, "--side").map(|s| if s == "bottom" { Side::Bottom } else { Side::Top }).unwrap_or(Side::Top));
+    ro.theme = arg_value(args, "--theme").unwrap_or_else(|| board.soldermask.clone());
+    if let Some(w) = arg_value(args, "--width").and_then(|s| s.parse::<u32>().ok()) {
+        ro.width = w;
+    }
+    if let Some(h) = arg_value(args, "--height").and_then(|s| s.parse::<u32>().ok()) {
+        ro.height = h;
+    }
+    let t0 = Instant::now();
+    let bytes: Vec<u8> = if out.ends_with(".svg") {
+        render_svg(board, &ro).into_bytes()
+    } else {
+        render_png(board, &ro)
+    };
+    let ms = t0.elapsed().as_micros() as i64 / 10;
+    if let Some(parent) = std::path::Path::new(&out).parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("veriboard render: failed to create directory: {}", e);
+                return 1;
+            }
+        }
+    }
+    if let Err(e) = std::fs::write(&out, &bytes) {
+        eprintln!("veriboard render: failed to write {}: {}", out, e);
+        return 1;
+    }
+    if has_flag(args, "--json") {
+        out_ln!(
+            "{}",
+            to_string(&Json::obj(vec![
+                ("ok", Json::b(true)),
+                ("out", Json::s(&out)),
+                ("bytes", Json::i(bytes.len() as i64)),
+                ("render_ms", Json::n(ms as f64 / 100.0)),
+            ]))
+        );
+    } else {
+        out_ln!("rendered {} ({} bytes, {:.1} ms)", out, bytes.len(), ms as f64 / 100.0);
+    }
+    0
+}
+
+fn cmd_variants(args: &[String]) -> i32 {
+    let pos = positional(args);
+    let file = match pos.first() {
+        Some(f) => f.clone(),
+        None => {
+            eprintln!("veriboard variants: missing <file.vb>");
+            return 2;
+        }
+    };
+    let src = match std::fs::read_to_string(&file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("veriboard variants: cannot read {}: {}", file, e);
+            return 2;
+        }
+    };
+    let opts = opts_from_args(args);
+    let count = arg_value(args, "--count").and_then(|s| s.parse::<usize>().ok()).unwrap_or(12);
+    let seed = arg_value(args, "--seed").and_then(|s| s.parse::<u64>().ok()).unwrap_or(20261224);
+    let (json, results) = explore_variants(&src, &file, &opts, count, seed);
+    if let Some(dir) = arg_value(args, "--out") {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(format!("{}/variants.json", dir), json.as_bytes());
+    }
+    if has_flag(args, "--json") {
+        out_ln!("{}", json);
+    } else {
+        let proved = results.iter().filter(|r| r.ok).count();
+        out_ln!("variants: {}/{} proved (seed {})", proved, results.len(), seed);
+        for r in &results {
+            if r.ok {
+                out_ln!(
+                    "  #{} ok  area {:.1} mm2  trace {:.1} mm  vias {}  amp margin {}%  clearance +{:.0} um  (via_cost {}, bottom_bias {}, width {}%)",
+                    r.id,
+                    r.metrics.area_mm2,
+                    r.metrics.trace_len_mm,
+                    r.metrics.vias,
+                    r.metrics.ampacity_margin_pct,
+                    r.metrics.clearance_margin_um,
+                    r.via_cost,
+                    r.layer_bias_bottom,
+                    r.width_scale_pct
+                );
+            } else {
+                out_ln!("  #{} failed ({} violations)", r.id, r.violations);
+            }
+        }
+    }
+    if results.iter().any(|r| r.ok) {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_blocks(args: &[String]) -> i32 {
+    let mut items: Vec<Json> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for name in builtin_block_names() {
+        let src = match builtin_block(name) {
+            Some(s) => s,
+            None => continue,
+        };
+        let opts = CompileOpts::default_opts();
+        let res = compile_source(src, &format!("@blocks/{}", name), &opts);
+        let mut ports: Vec<Json> = Vec::new();
+        let mut port_txt: Vec<String> = Vec::new();
+        if let Some(sng) = &res.sng {
+            for p in &sng.ports {
+                ports.push(Json::obj(vec![
+                    ("name", Json::s(&p.name)),
+                    ("type", Json::s(&p.kind.label())),
+                    ("at_mm", Json::arr(vec![Json::n(p.at.x as f64 / 1e6), Json::n(p.at.y as f64 / 1e6)])),
+                ]));
+                port_txt.push(format!("{}:{}", p.name, p.kind.label()));
+            }
+        }
+        let (comps, size) = match &res.board {
+            Some(b) => (b.metrics.components, format!("{}x{}mm", format_mm(b.width), format_mm(b.height))),
+            None => (0, "?".to_string()),
+        };
+        items.push(Json::obj(vec![
+            ("name", Json::s(name)),
+            ("title", Json::s(res.sng.as_ref().map(|s| s.title.clone()).unwrap_or_default().as_str())),
+            ("size", Json::s(&size)),
+            ("components", Json::i(comps as i64)),
+            ("ports", Json::Arr(ports)),
+            ("proved", Json::b(res.report.ok)),
+            ("violations", Json::i(res.report.error_count() as i64)),
+        ]));
+        lines.push(format!("{}  {}  {}  {} parts  {}  [{}]", name, size, if res.report.ok { "PROVED" } else { "FAILED" }, comps, port_txt.join(", "), res.sng.as_ref().map(|s| s.title.clone()).unwrap_or_default()));
+    }
+    if has_flag(args, "--json") {
+        out_ln!("{}", to_string_pretty(&Json::Arr(items)));
+    } else {
+        for l in lines {
+            out_ln!("{}", l);
+        }
+    }
+    0
+}
+
+fn cmd_inspect(args: &[String]) -> i32 {
+    let pos = positional(args);
+    let target = match pos.first() {
+        Some(t) => t.clone(),
+        None => {
+            eprintln!("veriboard inspect: missing <block|file.vb>");
+            return 2;
+        }
+    };
+    let opts = opts_from_args(args);
+    let res = if std::path::Path::new(&target).is_file() {
+        compile_path(&target, &opts)
+    } else if let Some(src) = builtin_block(&target) {
+        compile_source(src, &format!("@blocks/{}", target), &opts)
+    } else {
+        let path = format!("{}/{}.vb", opts.blocks_dir, target);
+        compile_path(&path, &opts)
+    };
+    if has_flag(args, "--json") {
+        let mut j = report_to_json(&res);
+        if let Json::Obj(items) = &mut j {
+            if let Some(sng) = &res.sng {
+                items.push((
+                    "ports".to_string(),
+                    Json::Arr(
+                        sng.ports
+                            .iter()
+                            .map(|p| {
+                                Json::obj(vec![
+                                    ("name", Json::s(&p.name)),
+                                    ("type", Json::s(&p.kind.label())),
+                                    ("at_mm", Json::arr(vec![Json::n(p.at.x as f64 / 1e6), Json::n(p.at.y as f64 / 1e6)])),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ));
+                items.push((
+                    "components".to_string(),
+                    Json::Arr(
+                        sng.comps
+                            .iter()
+                            .map(|c| {
+                                Json::obj(vec![
+                                    ("refdes", Json::s(&c.refdes)),
+                                    ("footprint", Json::s(&c.footprint)),
+                                    ("value", Json::s(&c.value)),
+                                    ("at_mm", Json::arr(vec![Json::n(c.at.x as f64 / 1e6), Json::n(c.at.y as f64 / 1e6)])),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ));
+            }
+        }
+        out_ln!("{}", to_string_pretty(&j));
+    } else {
+        print_human(&res, &target);
+        if let Some(sng) = &res.sng {
+            out_ln!("  kind: {:?}  size: {} x {} mm  layers: {}", sng.kind, format_mm(sng.width_nm), format_mm(sng.height_nm), sng.layer_count);
+            for p in &sng.ports {
+                out_ln!("  port {} : {} at ({}, {}) mm", p.name, p.kind.label(), format_mm(p.at.x), format_mm(p.at.y));
+            }
+            for c in &sng.comps {
+                if c.refdes == "PORT" {
+                    continue;
+                }
+                out_ln!("  {} : {} ({}) at ({}, {}) mm", c.refdes, c.footprint, c.value, format_mm(c.at.x), format_mm(c.at.y));
+            }
+        }
+    }
+    if res.report.ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_prove(args: &[String]) -> i32 {
+    let t0 = Instant::now();
+    let r = run_selfcheck();
+    let ms = t0.elapsed().as_micros() as i64 / 10;
+    if has_flag(args, "--json") {
+        out_ln!(
+            "{}",
+            to_string_pretty(&Json::obj(vec![
+                ("ok", Json::b(r.failed == 0)),
+                ("checks", Json::i(r.checks as i64)),
+                ("passed", Json::i(r.passed as i64)),
+                ("failed", Json::i(r.failed as i64)),
+                ("failures", Json::Arr(r.failures.iter().map(|f| Json::s(f)).collect())),
+                ("elapsed_ms", Json::n(ms as f64 / 100.0)),
+                ("track_a", Json::s("rustc: contracts stripped by compat.py")),
+                ("track_b", Json::s("Rattle + AnTT: kernel/*_proved targets")),
+            ]))
+        );
+    } else {
+        out_ln!("kernel self-check: {}/{} passed, {} failed ({:.1} ms)", r.passed, r.checks, r.failed, ms as f64 / 100.0);
+        for f in &r.failures {
+            out_ln!("  FAIL {}", f);
+        }
+    }
+    if r.failed == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_spec(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "skill") {
+        out_str!("{}", skill_md());
+    } else if args.iter().any(|a| a == "fab") {
+        for p in list_fab_profiles() {
+            out_ln!(
+                "{}: layers<={} trace>={}um clearance>={}um drill>={}um annular>={}um hole2hole>={}um edge>={}um silk>={}um mask_exp={}um copper={}oz",
+                p.name,
+                p.layers_max,
+                p.min_trace_nm / 1000,
+                p.min_clearance_nm / 1000,
+                p.min_drill_nm / 1000,
+                p.min_annular_ring_nm / 1000,
+                p.min_hole_to_hole_nm / 1000,
+                p.edge_clearance_nm / 1000,
+                p.silk_min_width_nm / 1000,
+                p.mask_expansion_nm / 1000,
+                p.copper_oz_x100 as f64 / 100.0
+            );
+        }
+    } else {
+        out_str!("{}", spec_text());
+    }
+    0
+}
+
+pub fn run(args: &[String]) -> i32 {
+    if args.is_empty() {
+        out_str!("{}", usage());
+        return 0;
+    }
+    let cmd = args[0].as_str();
+    let rest = &args[1..];
+    match cmd {
+        "version" | "--version" | "-V" => {
+            out_ln!("veriboard {}", VERSION);
+            0
+        }
+        "help" | "--help" | "-h" => {
+            out_str!("{}", usage());
+            0
+        }
+        "spec" => cmd_spec(rest),
+        "validate" | "check" => cmd_validate(rest),
+        "build" | "compile" => cmd_build(rest),
+        "export" => cmd_build(rest),
+        "render" => cmd_render(rest),
+        "variants" => cmd_variants(rest),
+        "blocks" => cmd_blocks(rest),
+        "inspect" => cmd_inspect(rest),
+        "prove" => cmd_prove(rest),
+        "emit-routing" => cmd_emit_routing(rest),
+        "mcp" => crate::mcp::serve(),
+        other => {
+            eprintln!("veriboard: unknown command '{}'", other);
+            out_str!("{}", usage());
+            2
+        }
+    }
+}
+
+fn fmt_um(nm: i64) -> String {
+    let neg = nm < 0;
+    let a = if neg { -nm } else { nm };
+    let whole = a / 1000;
+    let frac = a % 1000;
+    let mut s = String::new();
+    if neg {
+        s.push('-');
+    }
+    s.push_str(&format!("{}", whole));
+    if frac != 0 {
+        let f = format!("{:03}", frac);
+        let f = f.trim_end_matches('0');
+        s.push('.');
+        s.push_str(f);
+    }
+    s.push_str("um");
+    s
+}
+
+fn cmd_emit_routing(args: &[String]) -> i32 {
+    let pos = positional(args);
+    if pos.is_empty() {
+        eprintln!("usage: veriboard emit-routing <file.vb>");
+        return 2;
+    }
+    let opts = opts_from_args(args);
+    let res = compile_path(&pos[0], &opts);
+    let b = match &res.board {
+        Some(b) => b,
+        None => {
+            eprintln!("compile failed");
+            return 1;
+        }
+    };
+    for t in &b.traces {
+        if t.explicit {
+            continue;
+        }
+        out_ln!(
+            "  trace {} : ({}, {}) -> ({}, {}) width {} layer {}",
+            b.net_name(Some(t.net)),
+            fmt_um(t.a.x),
+            fmt_um(t.a.y),
+            fmt_um(t.b.x),
+            fmt_um(t.b.y),
+            fmt_um(t.width),
+            t.layer.name()
+        );
+    }
+    for v in &b.vias {
+        out_ln!(
+            "  via {} at ({}, {}) drill {} dia {}",
+            b.net_name(Some(v.net)),
+            fmt_um(v.at.x),
+            fmt_um(v.at.y),
+            fmt_um(v.drill),
+            fmt_um(v.dia)
+        );
+    }
+    0
+}
+
+pub fn fab_help() -> String {
+    format!("fab profiles: {}", fab_names().join(", "))
+}
+

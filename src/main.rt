@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+#![allow(dead_code)]
+
+mod kernel;
+mod model;
+mod json;
+mod sha256;
+mod dsl;
+mod engine;
+mod export;
+mod render;
+mod pipeline;
+mod spec;
+mod cli;
+mod mcp;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = cli::run(&args);
+    std::process::exit(code);
+}

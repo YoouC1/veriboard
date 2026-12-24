@@ -1,0 +1,1294 @@
+//! The four machine-checked theorems:
+//!   T1 DRC  - sweep-line exact squared-distance clearance over all copper pairs
+//!   T2 LVS/ERC - DSU physical connectivity <-> SNG logical nets, pin checks
+//!   T3 Power - voltage-domain isolation + IPC-2221 ampacity (traces and pours)
+//!   T4 DFM  - edge clearance, annular ring, drill, hole spacing, silk, placement
+//!
+//! Every violation carries an exact geometric counterexample and a
+//! deterministic, actionable fix suggestion for the self-healing loop.
+
+use crate::kernel::dfm::*;
+use crate::kernel::dsu::Dsu;
+use crate::kernel::geom::*;
+use crate::kernel::grid::isqrt_i128;
+use crate::kernel::ipc2221::*;
+use crate::kernel::sweep::*;
+use crate::model::*;
+
+use super::pour::pour_min_cut_width;
+
+fn pad_center(p: &Pad) -> Point {
+    shape_center(&p.shape)
+}
+
+fn shape_center(s: &Shape) -> Point {
+    let b = shape_aabb(s);
+    pt((b.min_x + b.max_x) / 2, (b.min_y + b.max_y) / 2)
+}
+
+fn shape_min_dim(s: &Shape) -> i64 {
+    match s {
+        Shape::Circle { r, .. } => 2 * r,
+        Shape::Rect { hw, hh, r, .. } => 2 * (*hw + *r).min(*hh + *r),
+        Shape::Capsule { a, b, r } => {
+            let dx = (a.x - b.x) as i128;
+            let dy = (a.y - b.y) as i128;
+            let len = isqrt_i128(dx * dx + dy * dy);
+            (2 * *r).min(len + 2 * *r)
+        }
+        Shape::Poly { pts } => {
+            let b = shape_aabb(s);
+            let _ = pts;
+            (b.max_x - b.min_x).min(b.max_y - b.min_y)
+        }
+    }
+}
+
+fn what_label(board: &Board, c: &Copper) -> String {
+    match c.kind {
+        CopperKind::Pad(i) => match board.pads.get(i) {
+            Some(p) => format!("pad {}.{}", board.comp_ref(p.comp), if p.pin.is_empty() { "?" } else { p.pin.as_str() }),
+            None => "pad".to_string(),
+        },
+        CopperKind::Trace(i) => format!("trace T{} (net {})", i, board.net_name(c.net)),
+        CopperKind::Via(i) => format!("via V{} (net {})", i, board.net_name(c.net)),
+        CopperKind::Pour(i) => format!("pour P{} (net {})", i, board.net_name(c.net)),
+    }
+}
+
+fn signed_mm(v: i64) -> String {
+    if v >= 0 {
+        format!("+{}", format_mm(v))
+    } else {
+        format_mm(v)
+    }
+}
+
+/// Deterministic shift vector suggestion, rounded to 0.01 mm.
+fn shift_vec(dx: i64, dy: i64, need_nm: i64) -> (i64, i64) {
+    let mut ddx = dx as i128;
+    let mut ddy = dy as i128;
+    let mut len = isqrt_i128(ddx * ddx + ddy * ddy) as i128;
+    if len == 0 {
+        ddx = 1;
+        ddy = 0;
+        len = 1;
+    }
+    let step = 10_000i128;
+    let need = need_nm.max(step as i64) as i128;
+    let shift = ((need + step - 1) / step) * step;
+    let sx = ((ddx * shift / len) / step) * step;
+    let sy = ((ddy * shift / len) / step) * step;
+    (sx as i64, sy as i64)
+}
+
+fn drc_fix(board: &Board, a: &Copper, b: &Copper, layer: Layer, actual: i64, required: i64) -> String {
+    let (p, q) = shape_closest_points(&a.shape, &b.shape);
+    let need = required - actual + 20_000;
+    // choose which primitive to move: trace > via > pad > pour
+    let rank = |c: &Copper| -> u8 {
+        match c.kind {
+            CopperKind::Trace(_) => 0,
+            CopperKind::Via(_) => 1,
+            CopperKind::Pad(_) => 2,
+            CopperKind::Pour(_) => 3,
+        }
+    };
+    let move_a = rank(a) <= rank(b);
+    let (moved, other, delta) = if move_a {
+        (a, b, pt(p.x - q.x, p.y - q.y))
+    } else {
+        (b, a, pt(q.x - p.x, q.y - p.y))
+    };
+    let mut dx = delta.x;
+    let mut dy = delta.y;
+    if dx == 0 && dy == 0 {
+        let ca = shape_center(&moved.shape);
+        let cb = shape_center(&other.shape);
+        dx = ca.x - cb.x;
+        dy = ca.y - cb.y;
+    }
+    let (sx, sy) = shift_vec(dx, dy, need);
+    let mut s = format!(
+        "move {} by ({}, {}) mm on {} (clearance {} mm < {} mm required)",
+        what_label(board, moved),
+        signed_mm(sx),
+        signed_mm(sy),
+        layer.name(),
+        format_mm(actual),
+        format_mm(required)
+    );
+    if let CopperKind::Trace(ti) = moved.kind {
+        if let Some(t) = board.traces.get(ti) {
+            let max_w = (t.width - 2 * (required - actual) - 40_000).max(0);
+            if max_w >= board.fab.min_trace_nm {
+                s.push_str(&format!("; or narrow it to {} mm", format_mm(max_w)));
+            }
+        }
+    }
+    s
+}
+
+fn nearest_same_net(board: &Board, net_idx: usize, from: &Copper, skip_idx: usize) -> Option<(Point, i64, String)> {
+    let mut best: Option<(Point, i64, String)> = None;
+    let mut i = 0usize;
+    while i < board.copper.len() {
+        if i != skip_idx {
+            let c = &board.copper[i];
+            if c.net == Some(net_idx) {
+                let d = shape_actual_dist_nm(&from.shape, &c.shape);
+                let better = match &best {
+                    None => true,
+                    Some((_, bd, _)) => d < *bd,
+                };
+                if better {
+                    let layer = first_layer_name(c.layer_mask);
+                    best = Some((shape_center(&c.shape), d, layer));
+                }
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+fn first_layer_name(mask: u8) -> String {
+    for l in [Layer::FCu, Layer::In1Cu, Layer::In2Cu, Layer::BCu] {
+        if (mask & l.bit()) != 0 {
+            return l.name().to_string();
+        }
+    }
+    "F.Cu".to_string()
+}
+
+fn is_nc(board: &Board, comp: usize, pin: &str) -> bool {
+    let refdes = board.comp_ref(comp);
+    board.sng.ncs.iter().any(|n| n.comp == refdes && n.pin == pin)
+}
+
+pub fn verify(board: &Board) -> Report {
+    let mut diags: Vec<Diag> = Vec::new();
+    let fab = &board.fab;
+    let d_min = fab.min_clearance_nm;
+    let w = board.width;
+    let h = board.height;
+
+    // route failures
+    for rf in &board.route_failures {
+        let mut d = Diag::new(
+            "ROUTE_FAILED",
+            "T2_LVS_ERC_EQUIVALENCE",
+            &format!("router could not connect pin '{}' of net '{}'", rf.pin, rf.net),
+        );
+        d.net_a = Some(rf.net.clone());
+        d.at = Some(rf.at);
+        d.span = rf.span.clone();
+        d.fix = Some(format!(
+            "move the component near ({}, {}) mm, widen the board, or add an explicit `route {} : ... through [(x,y)]` waypoint",
+            format_mm(rf.at.x),
+            format_mm(rf.at.y),
+            rf.net
+        ));
+        diags.push(d);
+    }
+
+    // ------------------------------------------------------------------ T1 DRC
+    let boxes: Vec<Aabb> = board.copper.iter().map(|c| c.aabb).collect();
+    let drc_pad = d_min.max(1);
+    let drc_boxes: Vec<Aabb> = boxes
+        .iter()
+        .map(|b| Aabb {
+            min_x: b.min_x.saturating_sub(drc_pad),
+            min_y: b.min_y.saturating_sub(drc_pad),
+            max_x: b.max_x.saturating_add(drc_pad),
+            max_y: b.max_y.saturating_add(drc_pad),
+        })
+        .collect();
+    let drc_pairs = sweep_pairs(&drc_boxes);
+    let pairs = sweep_pairs(&boxes);
+    let mut drc_obligations: u64 = 0;
+    let mut min_clearance = i64::MAX;
+    let mut drc_violations: usize = 0;
+    for &(i, j) in &drc_pairs {
+        let a = &board.copper[i];
+        let b = &board.copper[j];
+        let shared = a.layer_mask & b.layer_mask;
+        if shared == 0 {
+            continue;
+        }
+        if a.net.is_some() && a.net == b.net {
+            continue;
+        }
+        drc_obligations += 1;
+        let actual = shape_actual_dist_nm(&a.shape, &b.shape);
+        if actual < min_clearance {
+            min_clearance = actual;
+        }
+        if actual < d_min {
+            let mut reported = false;
+            for l in [Layer::FCu, Layer::In1Cu, Layer::In2Cu, Layer::BCu] {
+                if (shared & l.bit()) == 0 {
+                    continue;
+                }
+                if !reported {
+                    let (p, q) = shape_closest_points(&a.shape, &b.shape);
+                    let at = pt((p.x + q.x) / 2, (p.y + q.y) / 2);
+                    let na = board.net_name(a.net);
+                    let nb = board.net_name(b.net);
+                    let mut d = Diag::new(
+                        "DRC_CLEARANCE",
+                        "T1_DRC_CLEARANCE",
+                        &format!(
+                            "clearance violation on {}: {} ({}) vs {} ({}) is {} mm, minimum is {} mm",
+                            l.name(),
+                            what_label(board, a),
+                            na,
+                            what_label(board, b),
+                            nb,
+                            format_mm(actual),
+                            format_mm(d_min)
+                        ),
+                    );
+                    d.layer = Some(l.name().to_string());
+                    d.net_a = Some(na);
+                    d.net_b = Some(nb);
+                    d.at = Some(at);
+                    d.actual_nm = Some(actual);
+                    d.required_nm = Some(d_min);
+                    d.span = a.span.clone().or_else(|| b.span.clone());
+                    d.fix = Some(drc_fix(board, a, b, l, actual, d_min));
+                    diags.push(d);
+                    drc_violations += 1;
+                    reported = true;
+                }
+            }
+        }
+    }
+    if min_clearance == i64::MAX {
+        // No cross-net copper pairs within 2*d_min; compute exact minimum if small, else lower-bound 2*d_min.
+        if board.copper.len() <= 512 {
+            let mut i = 0usize;
+            while i < board.copper.len() {
+                let a = &board.copper[i];
+                let mut j = i + 1;
+                while j < board.copper.len() {
+                    let b = &board.copper[j];
+                    if (a.layer_mask & b.layer_mask) != 0 && !(a.net.is_some() && a.net == b.net) {
+                        let actual = shape_actual_dist_nm(&a.shape, &b.shape);
+                        if actual < min_clearance {
+                            min_clearance = actual;
+                        }
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+        if min_clearance == i64::MAX {
+            min_clearance = 0;
+        }
+    }
+
+    // ------------------------------------------------------------------ T2 ERC
+    let mut erc_violations: usize = 0;
+    let mut erc_obligations: u64 = 0;
+    let mut seen_pin: Vec<(usize, String)> = Vec::new();
+    for (pi, p) in board.pads.iter().enumerate() {
+        if p.mech || p.pin.is_empty() {
+            continue;
+        }
+        erc_obligations += 1;
+        if p.net.is_none() {
+            let key = (p.comp, p.pin.clone());
+            if seen_pin.iter().any(|x| x.0 == key.0 && x.1 == key.1) {
+                continue;
+            }
+            seen_pin.push(key);
+            if p.required && !is_nc(board, p.comp, &p.pin) {
+                let refdes = board.comp_ref(p.comp);
+                let mut d = Diag::new(
+                    "ERC_FLOATING_PIN",
+                    "T2_LVS_ERC_EQUIVALENCE",
+                    &format!("pin {}.{} is not connected to any net", refdes, p.pin),
+                );
+                d.net_a = Some(refdes.clone());
+                d.at = Some(pad_center(p));
+                d.span = p.span.clone();
+                d.fix = Some(format!(
+                    "add {}.{} to a net, or mark it intentionally unconnected with `nc {}.{}`",
+                    refdes, p.pin, refdes, p.pin
+                ));
+                let _ = pi;
+                diags.push(d);
+                erc_violations += 1;
+            }
+        }
+    }
+    // single-pin nets
+    for (ni, n) in board.nets.iter().enumerate() {
+        erc_obligations += 1;
+        if n.pins.len() < 2 {
+            let at = n
+                .pins
+                .first()
+                .and_then(|(ci, pin)| {
+                    board.comps.get(*ci).and_then(|c| {
+                        c.pins.iter().find(|p| &p.name == pin).and_then(|p| p.pads.first()).and_then(|pi| board.pads.get(*pi)).map(pad_center)
+                    })
+                })
+                .unwrap_or(pt(0, 0));
+            let mut d = Diag::new(
+                "ERC_SINGLE_PIN_NET",
+                "T2_LVS_ERC_EQUIVALENCE",
+                &format!("net '{}' has only {} pin(s); a net needs at least two", n.name, n.pins.len()),
+            );
+            d.net_a = Some(n.name.clone());
+            d.at = Some(at);
+            d.span = n.span.clone();
+            d.fix = Some(format!("connect another pin to net '{}' or remove the net", n.name));
+            let _ = ni;
+            diags.push(d);
+            erc_violations += 1;
+        }
+    }
+    // voltage rating
+    let mut seen_vr: Vec<(usize, String, usize)> = Vec::new();
+    for (ni, n) in board.nets.iter().enumerate() {
+        let v = n.kind.voltage_mv();
+        if v <= 0 {
+            continue;
+        }
+        for (ci, pin) in &n.pins {
+            erc_obligations += 1;
+            let comp = match board.comps.get(*ci) {
+                Some(c) => c,
+                None => continue,
+            };
+            let pin_inst = match comp.pins.iter().find(|p| &p.name == pin) {
+                Some(p) => p,
+                None => continue,
+            };
+            for &pad_idx in &pin_inst.pads {
+                if let Some(pad) = board.pads.get(pad_idx) {
+                    if pad.vmax_mv > 0 && v > pad.vmax_mv {
+                        let key = (*ci, pin.clone(), ni);
+                        if seen_vr.iter().any(|x| x.0 == key.0 && x.1 == key.1 && x.2 == key.2) {
+                            continue;
+                        }
+                        seen_vr.push(key);
+                        let mut d = Diag::new(
+                            "ERC_VOLTAGE_RATING",
+                            "T3_POWER_ISOLATION_IPC2221",
+                            &format!(
+                                "pin {}.{} is rated {} V but net '{}' is {} V",
+                                comp.refdes,
+                                pin,
+                                format_mv(pad.vmax_mv),
+                                n.name,
+                                format_mv(v)
+                            ),
+                        );
+                        d.net_a = Some(n.name.clone());
+                        d.at = Some(pad_center(pad));
+                        d.extra.push(("actual_v".to_string(), format_mv(v)));
+                        d.extra.push(("required_v".to_string(), format_mv(pad.vmax_mv)));
+                        d.span = pad.span.clone();
+                        d.fix = Some(format!(
+                            "do not connect {}.{} to {} V; use a regulator/level shifter or a part rated above {} V",
+                            comp.refdes,
+                            pin,
+                            format_mv(v),
+                            format_mv(v)
+                        ));
+                        diags.push(d);
+                        erc_violations += 1;
+                    }
+                }
+            }
+        }
+    }
+    // unconnected block ports
+    for (ci, c) in board.comps.iter().enumerate() {
+        if !c.is_port {
+            continue;
+        }
+        for pin in &c.pins {
+            erc_obligations += 1;
+            let connected = pin.pads.iter().any(|pi| board.pads.get(*pi).map(|p| p.net.is_some()).unwrap_or(false));
+            if !connected {
+                let at = pin.pads.first().and_then(|pi| board.pads.get(*pi)).map(pad_center).unwrap_or(c.at);
+                let mut d = Diag::new(
+                    "ERC_UNCONNECTED_PORT",
+                    "T2_LVS_ERC_EQUIVALENCE",
+                    &format!("block port {}.{} is not connected in the parent board", c.refdes, pin.name),
+                );
+                d.net_a = Some(c.refdes.clone());
+                d.at = Some(at);
+                d.span = c.span.clone();
+                d.fix = Some(format!("add {}.{} to a parent net", c.refdes, pin.name));
+                let _ = ci;
+                diags.push(d);
+                erc_violations += 1;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ T2 LVS
+    // Physical connectivity is purely geometric across shared copper layers,
+    // regardless of logical net, so shorts merge nets into one component.
+    let n_cu = board.copper.len();
+    let mut dsu = Dsu::new(n_cu);
+    for &(i, j) in &pairs {
+        let a = &board.copper[i];
+        let b = &board.copper[j];
+        if (a.layer_mask & b.layer_mask) == 0 {
+            continue;
+        }
+        if shape_intersects(&a.shape, &b.shape) {
+            dsu.union(i, j);
+        }
+    }
+    let mut lvs_violations: usize = 0;
+    let mut lvs_obligations: u64 = 0;
+    // every net's pads must be in one physical component
+    for (ni, n) in board.nets.iter().enumerate() {
+        let mut pad_cu: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+        while i < board.copper.len() {
+            if let CopperKind::Pad(pi) = board.copper[i].kind {
+                if board.pads.get(pi).map(|p| p.net == Some(ni)).unwrap_or(false) {
+                    pad_cu.push(i);
+                }
+            }
+            i += 1;
+        }
+        if pad_cu.len() < 2 {
+            continue;
+        }
+        lvs_obligations += 1;
+        let root = dsu.find(pad_cu[0]);
+        let mut bad: Vec<usize> = Vec::new();
+        for &pc in &pad_cu {
+            if dsu.find(pc) != root {
+                bad.push(pc);
+            }
+        }
+        if !bad.is_empty() {
+            // report the first disconnected pad with the nearest same-net copper
+            let pc = bad[0];
+            let c = &board.copper[pc];
+            let at = shape_center(&c.shape);
+            let pad_label = what_label(board, c);
+            let near = nearest_same_net(board, ni, c, pc);
+            let mut d = Diag::new(
+                "LVS_OPEN_NET",
+                "T2_LVS_ERC_EQUIVALENCE",
+                &format!(
+                    "net '{}' is physically open: {} at ({}, {}) mm is not connected to the rest of the net ({} pad(s) disconnected)",
+                    n.name,
+                    pad_label,
+                    format_mm(at.x),
+                    format_mm(at.y),
+                    bad.len()
+                ),
+            );
+            d.net_a = Some(n.name.clone());
+            d.at = Some(at);
+            d.span = c.span.clone();
+            match near {
+                Some((np, gap, layer)) => {
+                    d.actual_nm = Some(gap);
+                    d.required_nm = Some(0);
+                    d.fix = Some(format!(
+                        "route net '{}' from {} at ({}, {}) mm to nearest same-net copper at ({}, {}) mm on {} (gap {} mm)",
+                        n.name,
+                        pad_label,
+                        format_mm(at.x),
+                        format_mm(at.y),
+                        format_mm(np.x),
+                        format_mm(np.y),
+                        layer,
+                        format_mm(gap)
+                    ));
+                }
+                None => {
+                    d.fix = Some(format!("add copper connecting {} to net '{}'", pad_label, n.name));
+                }
+            }
+            diags.push(d);
+            lvs_violations += 1;
+        }
+    }
+    // no physical component may mix two nets
+    let mut comp_nets: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut ci_map: Vec<usize> = vec![usize::MAX; n_cu];
+    let mut i = 0usize;
+    while i < n_cu {
+        let r = dsu.find(i);
+        let mut found = false;
+        for (k, (root, nets)) in comp_nets.iter_mut().enumerate() {
+            if *root == r {
+                ci_map[i] = k;
+                if let Some(nn) = board.copper[i].net {
+                    if !nets.contains(&nn) {
+                        nets.push(nn);
+                    }
+                }
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            let mut nets: Vec<usize> = Vec::new();
+            if let Some(nn) = board.copper[i].net {
+                nets.push(nn);
+            }
+            ci_map[i] = comp_nets.len();
+            comp_nets.push((r, nets));
+        }
+        i += 1;
+    }
+    let mut reported_short: Vec<(usize, usize)> = Vec::new();
+    for (k, (_, nets)) in comp_nets.iter().enumerate() {
+        if nets.len() < 2 {
+            continue;
+        }
+        lvs_obligations += 1;
+        let mut a_net = nets[0];
+        let mut b_net = nets[1];
+        if a_net > b_net {
+            let t = a_net;
+            a_net = b_net;
+            b_net = t;
+        }
+        if reported_short.iter().any(|x| x.0 == a_net && x.1 == b_net) {
+            continue;
+        }
+        reported_short.push((a_net, b_net));
+        // find a concrete pair of intersecting primitives from the two nets
+        let mut at = pt(0, 0);
+        let mut layer = "F.Cu".to_string();
+        let mut found_pair = false;
+        let mut x = 0usize;
+        while x < n_cu && !found_pair {
+            if ci_map[x] == k && board.copper[x].net == Some(a_net) {
+                let mut y = 0usize;
+                while y < n_cu && !found_pair {
+                    if ci_map[y] == k && board.copper[y].net == Some(b_net) {
+                        let shared = board.copper[x].layer_mask & board.copper[y].layer_mask;
+                        if shared != 0 && shape_intersects(&board.copper[x].shape, &board.copper[y].shape) {
+                            let (p, q) = shape_closest_points(&board.copper[x].shape, &board.copper[y].shape);
+                            at = pt((p.x + q.x) / 2, (p.y + q.y) / 2);
+                            layer = first_layer_name(shared);
+                            found_pair = true;
+                        }
+                    }
+                    y += 1;
+                }
+            }
+            x += 1;
+        }
+        let mut d = Diag::new(
+            "LVS_SHORT",
+            "T2_LVS_ERC_EQUIVALENCE",
+            &format!("nets '{}' and '{}' are physically merged into one copper component", board.net_name(Some(a_net)), board.net_name(Some(b_net))),
+        );
+        d.layer = Some(layer.clone());
+        d.net_a = Some(board.net_name(Some(a_net)));
+        d.net_b = Some(board.net_name(Some(b_net)));
+        d.at = Some(at);
+        d.actual_nm = Some(0);
+        d.required_nm = Some(d_min);
+        d.fix = Some(format!(
+            "separate nets '{}' and '{}' at ({}, {}) mm on {}: remove the touching copper or move it by at least {} mm",
+            board.net_name(Some(a_net)),
+            board.net_name(Some(b_net)),
+            format_mm(at.x),
+            format_mm(at.y),
+            layer,
+            format_mm(d_min)
+        ));
+        diags.push(d);
+        lvs_violations += 1;
+    }
+
+    // ------------------------------------------------------------------ T3 power
+    let mut ipc_violations: usize = 0;
+    let mut ipc_obligations: u64 = 0;
+    let mut power_short: usize = 0;
+    let mut voltage_pairs: u64 = 0;
+    let mut power_nets: Vec<usize> = Vec::new();
+    for (ni, n) in board.nets.iter().enumerate() {
+        if n.kind.voltage_mv() >= 0 {
+            power_nets.push(ni);
+        }
+    }
+    let mut a_i = 0usize;
+    while a_i < power_nets.len() {
+        let mut b_i = a_i + 1;
+        while b_i < power_nets.len() {
+            let na = power_nets[a_i];
+            let nb = power_nets[b_i];
+            let va = board.nets[na].kind.voltage_mv();
+            let vb = board.nets[nb].kind.voltage_mv();
+            if va != vb {
+                voltage_pairs += 1;
+                // Does ANY physical DSU component contain copper from both power domains?
+                let mut roots_a: Vec<usize> = Vec::new();
+                let mut x = 0usize;
+                while x < n_cu {
+                    if board.copper[x].net == Some(na) {
+                        let r = dsu.find(x);
+                        if !roots_a.contains(&r) {
+                            roots_a.push(r);
+                        }
+                    }
+                    x += 1;
+                }
+                let mut shared_comp = false;
+                let mut y = 0usize;
+                while y < n_cu {
+                    if board.copper[y].net == Some(nb) {
+                        let r = dsu.find(y);
+                        if roots_a.contains(&r) {
+                            shared_comp = true;
+                            break;
+                        }
+                    }
+                    y += 1;
+                }
+                if shared_comp {
+                    let mut d = Diag::new(
+                        "POWER_DOMAIN_SHORT",
+                        "T3_POWER_ISOLATION_IPC2221",
+                        &format!(
+                            "voltage domains '{}' ({} V) and '{}' ({} V) share one copper component",
+                            board.nets[na].name,
+                            format_mv(va),
+                            board.nets[nb].name,
+                            format_mv(vb)
+                        ),
+                    );
+                    d.net_a = Some(board.nets[na].name.clone());
+                    d.net_b = Some(board.nets[nb].name.clone());
+                    d.actual_nm = Some(0);
+                    d.required_nm = Some(d_min);
+                    d.fix = Some(format!("remove the copper bridge between '{}' and '{}'", board.nets[na].name, board.nets[nb].name));
+                    diags.push(d);
+                    power_short += 1;
+                }
+            }
+            b_i += 1;
+        }
+        a_i += 1;
+    }
+    let mut min_amp_margin_pct = i64::MAX;
+    for (ni, n) in board.nets.iter().enumerate() {
+        let cur = n.kind.max_current_ma();
+        if cur <= 0 {
+            continue;
+        }
+        let dt = n.kind.delta_t_c().max(1);
+        let req_ext = ipc2221_min_width_nm(cur, dt, fab.copper_oz_x100, false);
+        let req_int = ipc2221_min_width_nm(cur, dt, fab.copper_oz_x100, true);
+        let mut copper_count = 0usize;
+        for (ti, t) in board.traces.iter().enumerate() {
+            if t.net != ni {
+                continue;
+            }
+            copper_count += 1;
+            ipc_obligations += 1;
+            let req = if t.layer.is_external() { req_ext } else { req_int };
+            let margin = (t.width - req) * 100 / req.max(1);
+            if margin < min_amp_margin_pct {
+                min_amp_margin_pct = margin;
+            }
+            if t.width < req {
+                let mid = pt((t.a.x + t.b.x) / 2, (t.a.y + t.b.y) / 2);
+                let mut d = Diag::new(
+                    "IPC2221_AMPACITY",
+                    "T3_POWER_ISOLATION_IPC2221",
+                    &format!(
+                        "trace T{} on net '{}' is {} mm wide; IPC-2221 requires {} mm for {} mA at {} C rise on {} layer",
+                        ti,
+                        n.name,
+                        format_mm(t.width),
+                        format_mm(req),
+                        cur,
+                        dt,
+                        if t.layer.is_external() { "external" } else { "internal" }
+                    ),
+                );
+                d.layer = Some(t.layer.name().to_string());
+                d.net_a = Some(n.name.clone());
+                d.at = Some(mid);
+                d.actual_nm = Some(t.width);
+                d.required_nm = Some(req);
+                d.span = t.span.clone();
+                d.fix = Some(format!(
+                    "increase trace width on net '{}' from {} mm to {} mm ({} mA, {} C rise, {} layer)",
+                    n.name,
+                    format_mm(t.width),
+                    format_mm(req),
+                    cur,
+                    dt,
+                    if t.layer.is_external() { "external" } else { "internal" }
+                ));
+                diags.push(d);
+                ipc_violations += 1;
+            }
+        }
+        // pours on this net
+        let mut pour_layers: Vec<Layer> = Vec::new();
+        for p in &board.pours {
+            if p.net == ni && !pour_layers.contains(&p.layer) {
+                pour_layers.push(p.layer);
+            }
+        }
+        for l in &pour_layers {
+            copper_count += 1;
+            ipc_obligations += 1;
+            let req = if l.is_external() { req_ext } else { req_int };
+            let cut = pour_min_cut_width(board, ni, *l);
+            let margin = (cut - req) * 100 / req.max(1);
+            if margin < min_amp_margin_pct {
+                min_amp_margin_pct = margin;
+            }
+            if cut < req {
+                let mut d = Diag::new(
+                    "IPC2221_AMPACITY",
+                    "T3_POWER_ISOLATION_IPC2221",
+                    &format!(
+                        "pour on net '{}' ({}) has minimum cross-section {} mm; IPC-2221 requires {} mm for {} mA at {} C rise",
+                        n.name,
+                        l.name(),
+                        format_mm(cut),
+                        format_mm(req),
+                        cur,
+                        dt
+                    ),
+                );
+                d.layer = Some(l.name().to_string());
+                d.net_a = Some(n.name.clone());
+                d.actual_nm = Some(cut);
+                d.required_nm = Some(req);
+                d.fix = Some(format!(
+                    "widen the pour on net '{}' ({}) so every cross-section is at least {} mm, or add a parallel trace",
+                    n.name,
+                    l.name(),
+                    format_mm(req)
+                ));
+                diags.push(d);
+                ipc_violations += 1;
+            }
+        }
+        if copper_count == 0 {
+            ipc_obligations += 1;
+            let mut d = Diag::new(
+                "IPC2221_AMPACITY",
+                "T3_POWER_ISOLATION_IPC2221",
+                &format!("power net '{}' ({} mA) has no trace or pour to carry its current", n.name, cur),
+            );
+            d.net_a = Some(n.name.clone());
+            d.actual_nm = Some(0);
+            d.required_nm = Some(req_ext);
+            d.fix = Some(format!(
+                "route net '{}' with a trace of at least {} mm or add `pour {} layer F.Cu`",
+                n.name,
+                format_mm(req_ext),
+                n.name
+            ));
+            diags.push(d);
+            ipc_violations += 1;
+        }
+    }
+    if min_amp_margin_pct == i64::MAX {
+        min_amp_margin_pct = 0;
+    }
+
+    // ------------------------------------------------------------------ T4 DFM
+    let mut dfm_violations: usize = 0;
+    let mut dfm_obligations: u64 = 0;
+    // copper edge clearance
+    for c in &board.copper {
+        dfm_obligations += 1;
+        let ed = edge_distance_nm(c.aabb, w, h);
+        if ed < fab.edge_clearance_nm {
+            let need = fab.edge_clearance_nm - ed + 20_000;
+            let (sx, sy) = inward_shift(c.aabb, w, h, need);
+            let mut d = Diag::new(
+                "DFM_EDGE_CLEARANCE",
+                "T4_DFM_ENVELOPE",
+                &format!(
+                    "{} is {} mm from the board edge; minimum edge clearance is {} mm",
+                    what_label(board, c),
+                    format_mm(ed),
+                    format_mm(fab.edge_clearance_nm)
+                ),
+            );
+            d.layer = Some(first_layer_name(c.layer_mask));
+            d.net_a = Some(board.net_name(c.net));
+            d.at = Some(shape_center(&c.shape));
+            d.actual_nm = Some(ed);
+            d.required_nm = Some(fab.edge_clearance_nm);
+            d.span = c.span.clone();
+            d.fix = Some(format!(
+                "move {} inward by ({}, {}) mm",
+                what_label(board, c),
+                signed_mm(sx),
+                signed_mm(sy)
+            ));
+            diags.push(d);
+            dfm_violations += 1;
+        }
+    }
+    // drills: edge clearance, annular ring, min drill
+    let mut drills: Vec<(Point, i64, String, Option<Span>)> = Vec::new();
+    for (pi, p) in board.pads.iter().enumerate() {
+        if p.drill <= 0 {
+            continue;
+        }
+        let c = pad_center(p);
+        let label = format!("pad {}.{}", board.comp_ref(p.comp), p.pin);
+        drills.push((c, p.drill, label.clone(), p.span.clone()));
+        dfm_obligations += 1;
+        let ed = c.x.min(w - c.x).min(c.y).min(h - c.y) - p.drill / 2;
+        if ed < fab.edge_clearance_nm {
+            let mut d = Diag::new(
+                "DFM_EDGE_CLEARANCE",
+                "T4_DFM_ENVELOPE",
+                &format!("drill of {} is {} mm from the board edge; minimum is {} mm", label, format_mm(ed), format_mm(fab.edge_clearance_nm)),
+            );
+            d.at = Some(c);
+            d.actual_nm = Some(ed);
+            d.required_nm = Some(fab.edge_clearance_nm);
+            d.span = p.span.clone();
+            d.fix = Some(format!("move {} inward by {} mm", label, format_mm(fab.edge_clearance_nm - ed + 20_000)));
+            diags.push(d);
+            dfm_violations += 1;
+        }
+        dfm_obligations += 1;
+        let min_dim = shape_min_dim(&p.shape);
+        if !annular_ring_ok(min_dim, p.drill, fab.min_annular_ring_nm) {
+            let ring = annular_ring_nm(min_dim, p.drill);
+            let mut d = Diag::new(
+                "DFM_ANNULAR_RING",
+                "T4_DFM_ENVELOPE",
+                &format!(
+                    "{} has annular ring {} mm (pad {} mm, drill {} mm); minimum is {} mm",
+                    label,
+                    format_mm(ring),
+                    format_mm(min_dim),
+                    format_mm(p.drill),
+                    format_mm(fab.min_annular_ring_nm)
+                ),
+            );
+            d.at = Some(c);
+            d.actual_nm = Some(ring);
+            d.required_nm = Some(fab.min_annular_ring_nm);
+            d.span = p.span.clone();
+            d.fix = Some(format!(
+                "increase the pad to at least {} mm or reduce the drill to at most {} mm",
+                format_mm(p.drill + 2 * fab.min_annular_ring_nm),
+                format_mm(min_dim - 2 * fab.min_annular_ring_nm)
+            ));
+            diags.push(d);
+            dfm_violations += 1;
+        }
+        dfm_obligations += 1;
+        if !min_drill_ok(p.drill, fab.min_drill_nm) {
+            let mut d = Diag::new(
+                "DFM_MIN_DRILL",
+                "T4_DFM_ENVELOPE",
+                &format!("{} drill {} mm is below the {} mm minimum", label, format_mm(p.drill), format_mm(fab.min_drill_nm)),
+            );
+            d.at = Some(c);
+            d.actual_nm = Some(p.drill);
+            d.required_nm = Some(fab.min_drill_nm);
+            d.span = p.span.clone();
+            d.fix = Some(format!("increase the drill from {} mm to {} mm", format_mm(p.drill), format_mm(fab.min_drill_nm)));
+            diags.push(d);
+            dfm_violations += 1;
+        }
+        let _ = pi;
+    }
+    for (vi, v) in board.vias.iter().enumerate() {
+        let label = format!("via V{}", vi);
+        drills.push((v.at, v.drill, label.clone(), v.span.clone()));
+        dfm_obligations += 1;
+        let ed = v.at.x.min(w - v.at.x).min(v.at.y).min(h - v.at.y) - v.drill / 2;
+        if ed < fab.edge_clearance_nm {
+            let mut d = Diag::new(
+                "DFM_EDGE_CLEARANCE",
+                "T4_DFM_ENVELOPE",
+                &format!("{} drill is {} mm from the board edge; minimum is {} mm", label, format_mm(ed), format_mm(fab.edge_clearance_nm)),
+            );
+            d.at = Some(v.at);
+            d.actual_nm = Some(ed);
+            d.required_nm = Some(fab.edge_clearance_nm);
+            d.span = v.span.clone();
+            d.fix = Some(format!("move {} inward by {} mm", label, format_mm(fab.edge_clearance_nm - ed + 20_000)));
+            diags.push(d);
+            dfm_violations += 1;
+        }
+        dfm_obligations += 1;
+        let ring = (v.dia - v.drill) / 2;
+        if v.dia <= v.drill || ring < fab.min_annular_ring_nm {
+            let mut d = Diag::new(
+                "DFM_ANNULAR_RING",
+                "T4_DFM_ENVELOPE",
+                &format!(
+                    "{} annular ring {} mm (dia {} mm, drill {} mm); minimum is {} mm",
+                    label,
+                    format_mm(ring.max(0)),
+                    format_mm(v.dia),
+                    format_mm(v.drill),
+                    format_mm(fab.min_annular_ring_nm)
+                ),
+            );
+            d.at = Some(v.at);
+            d.actual_nm = Some(ring.max(0));
+            d.required_nm = Some(fab.min_annular_ring_nm);
+            d.span = v.span.clone();
+            d.fix = Some(format!(
+                "increase via diameter to at least {} mm or reduce drill to at most {} mm",
+                format_mm(v.drill + 2 * fab.min_annular_ring_nm),
+                format_mm(v.dia - 2 * fab.min_annular_ring_nm)
+            ));
+            diags.push(d);
+            dfm_violations += 1;
+        }
+        dfm_obligations += 1;
+        if !min_drill_ok(v.drill, fab.min_drill_nm) {
+            let mut d = Diag::new(
+                "DFM_MIN_DRILL",
+                "T4_DFM_ENVELOPE",
+                &format!("{} drill {} mm is below the {} mm minimum", label, format_mm(v.drill), format_mm(fab.min_drill_nm)),
+            );
+            d.at = Some(v.at);
+            d.actual_nm = Some(v.drill);
+            d.required_nm = Some(fab.min_drill_nm);
+            d.span = v.span.clone();
+            d.fix = Some(format!("increase the via drill to {} mm", format_mm(fab.min_drill_nm)));
+            diags.push(d);
+            dfm_violations += 1;
+        }
+    }
+    for (hi, hole) in board.holes.iter().enumerate() {
+        let label = format!("mounting hole H{}", hi);
+        drills.push((hole.at, hole.drill, label.clone(), hole.span.clone()));
+        dfm_obligations += 1;
+        let ed = hole.at.x.min(w - hole.at.x).min(hole.at.y).min(h - hole.at.y) - hole.drill / 2;
+        if ed < fab.edge_clearance_nm {
+            let mut d = Diag::new(
+                "DFM_EDGE_CLEARANCE",
+                "T4_DFM_ENVELOPE",
+                &format!("{} is {} mm from the board edge; minimum is {} mm", label, format_mm(ed), format_mm(fab.edge_clearance_nm)),
+            );
+            d.at = Some(hole.at);
+            d.actual_nm = Some(ed);
+            d.required_nm = Some(fab.edge_clearance_nm);
+            d.span = hole.span.clone();
+            d.fix = Some(format!("move {} inward by {} mm", label, format_mm(fab.edge_clearance_nm - ed + 20_000)));
+            diags.push(d);
+            dfm_violations += 1;
+        }
+        dfm_obligations += 1;
+        if !min_drill_ok(hole.drill, fab.min_drill_nm) {
+            let mut d = Diag::new(
+                "DFM_MIN_DRILL",
+                "T4_DFM_ENVELOPE",
+                &format!("{} drill {} mm is below the {} mm minimum", label, format_mm(hole.drill), format_mm(fab.min_drill_nm)),
+            );
+            d.at = Some(hole.at);
+            d.actual_nm = Some(hole.drill);
+            d.required_nm = Some(fab.min_drill_nm);
+            d.span = hole.span.clone();
+            d.fix = Some(format!("increase the drill to {} mm", format_mm(fab.min_drill_nm)));
+            diags.push(d);
+            dfm_violations += 1;
+        }
+    }
+    // hole-to-hole spacing (inflate each drill AABB by half min_hole_to_hole_nm)
+    let mut dboxes: Vec<Aabb> = Vec::new();
+    let hole_pad = (fab.min_hole_to_hole_nm + 1) / 2;
+    for (c, d, _, _) in &drills {
+        let r = d / 2 + hole_pad;
+        dboxes.push(Aabb { min_x: c.x - r, min_y: c.y - r, max_x: c.x + r, max_y: c.y + r });
+    }
+    let dpairs = sweep_pairs(&dboxes);
+    for &(i, j) in &dpairs {
+        dfm_obligations += 1;
+        let (c1, d1, l1, s1) = &drills[i];
+        let (c2, d2, l2, s2) = &drills[j];
+        if !hole_spacing_ok(*c1, *d1, *c2, *d2, fab.min_hole_to_hole_nm) {
+            let gap = isqrt_i128(dist_sq(*c1, *c2)) - (d1 + d2) / 2;
+            let mid = pt((c1.x + c2.x) / 2, (c1.y + c2.y) / 2);
+            let (sx, sy) = shift_vec(c2.x - c1.x, c2.y - c1.y, fab.min_hole_to_hole_nm - gap + 20_000);
+            let mut d = Diag::new(
+                "DFM_HOLE_SPACING",
+                "T4_DFM_ENVELOPE",
+                &format!(
+                    "{} and {} are {} mm apart edge-to-edge; minimum hole spacing is {} mm",
+                    l1,
+                    l2,
+                    format_mm(gap),
+                    format_mm(fab.min_hole_to_hole_nm)
+                ),
+            );
+            d.at = Some(mid);
+            d.actual_nm = Some(gap);
+            d.required_nm = Some(fab.min_hole_to_hole_nm);
+            d.span = s1.clone().or_else(|| s2.clone());
+            d.fix = Some(format!("move {} by ({}, {}) mm", l2, signed_mm(sx), signed_mm(sy)));
+            diags.push(d);
+            dfm_violations += 1;
+        }
+    }
+    // min trace width + degenerate
+    for (ti, t) in board.traces.iter().enumerate() {
+        dfm_obligations += 1;
+        if t.width <= 0 {
+            let mut d = Diag::new("DFM_DEGENERATE", "T4_DFM_ENVELOPE", &format!("trace T{} has non-positive width {}", ti, t.width));
+            d.at = Some(t.a);
+            d.span = t.span.clone();
+            d.fix = Some(format!("set the trace width to at least {} mm", format_mm(fab.min_trace_nm)));
+            diags.push(d);
+            dfm_violations += 1;
+        } else if !min_trace_ok(t.width, fab.min_trace_nm) {
+            let mut d = Diag::new(
+                "DFM_MIN_TRACE",
+                "T4_DFM_ENVELOPE",
+                &format!(
+                    "trace T{} on net '{}' is {} mm wide; minimum is {} mm",
+                    ti,
+                    board.net_name(Some(t.net)),
+                    format_mm(t.width),
+                    format_mm(fab.min_trace_nm)
+                ),
+            );
+            d.layer = Some(t.layer.name().to_string());
+            d.net_a = Some(board.net_name(Some(t.net)));
+            d.at = Some(pt((t.a.x + t.b.x) / 2, (t.a.y + t.b.y) / 2));
+            d.actual_nm = Some(t.width);
+            d.required_nm = Some(fab.min_trace_nm);
+            d.span = t.span.clone();
+            d.fix = Some(format!("increase the trace width from {} mm to {} mm", format_mm(t.width), format_mm(fab.min_trace_nm)));
+            diags.push(d);
+            dfm_violations += 1;
+        }
+    }
+    for (pi, p) in board.pads.iter().enumerate() {
+        let b = shape_aabb(&p.shape);
+        if b.max_x <= b.min_x || b.max_y <= b.min_y {
+            let mut d = Diag::new("DFM_DEGENERATE", "T4_DFM_ENVELOPE", &format!("pad {} has zero size", pi));
+            d.at = Some(pad_center(p));
+            d.span = p.span.clone();
+            d.fix = Some("give the pad a positive width and height".to_string());
+            diags.push(d);
+            dfm_violations += 1;
+        }
+    }
+    // silk: over pad, min width, edge clearance
+    let mask_e = fab.mask_expansion_nm;
+    for (si, s) in board.silk.iter().enumerate() {
+        dfm_obligations += 1;
+        if s.width < fab.silk_min_width_nm {
+            let mut d = Diag::new(
+                "DFM_SILK_WIDTH",
+                "T4_DFM_ENVELOPE",
+                &format!("silk stroke S{} is {} mm wide; minimum is {} mm", si, format_mm(s.width), format_mm(fab.silk_min_width_nm)),
+            );
+            d.at = Some(pt((s.a.x + s.b.x) / 2, (s.a.y + s.b.y) / 2));
+            d.actual_nm = Some(s.width);
+            d.required_nm = Some(fab.silk_min_width_nm);
+            d.fix = Some(format!("increase the silk stroke width to {} mm", format_mm(fab.silk_min_width_nm)));
+            diags.push(d);
+            dfm_violations += 1;
+        }
+        let sb = Aabb {
+            min_x: s.a.x.min(s.b.x) - s.width / 2,
+            min_y: s.a.y.min(s.b.y) - s.width / 2,
+            max_x: s.a.x.max(s.b.x) + s.width / 2,
+            max_y: s.a.y.max(s.b.y) + s.width / 2,
+        };
+        let ed = edge_distance_nm(sb, w, h);
+        if ed < fab.silk_edge_clearance_nm {
+            let mut d = Diag::new(
+                "DFM_EDGE_CLEARANCE",
+                "T4_DFM_ENVELOPE",
+                &format!("silk stroke S{} is {} mm from the board edge; minimum is {} mm", si, format_mm(ed), format_mm(fab.silk_edge_clearance_nm)),
+            );
+            d.layer = Some(if s.side == Side::Top { "F.SilkS" } else { "B.SilkS" }.to_string());
+            d.at = Some(pt((s.a.x + s.b.x) / 2, (s.a.y + s.b.y) / 2));
+            d.actual_nm = Some(ed);
+            d.required_nm = Some(fab.silk_edge_clearance_nm);
+            d.fix = Some("move the silkscreen stroke inward or remove it".to_string());
+            diags.push(d);
+            dfm_violations += 1;
+        }
+        let stroke = Shape::Capsule { a: s.a, b: s.b, r: s.width / 2 };
+        for p in &board.pads {
+            if !p.mask_open {
+                continue;
+            }
+            let side_ok = if p.is_tht {
+                true
+            } else {
+                (s.side == Side::Top && (p.layer_mask & Layer::FCu.bit()) != 0) || (s.side == Side::Bottom && (p.layer_mask & Layer::BCu.bit()) != 0)
+            };
+            if !side_ok {
+                continue;
+            }
+            let r = shape_radius(&stroke) as i128 + shape_radius(&p.shape) as i128 + mask_e as i128;
+            if core_dist_sq(&stroke, &p.shape) < r * r {
+                let (cp, cq) = shape_closest_points(&stroke, &p.shape);
+                let at = pt((cp.x + cq.x) / 2, (cp.y + cq.y) / 2);
+                let mut d = Diag::new(
+                    "DFM_SILK_OVER_PAD",
+                    "T4_DFM_ENVELOPE",
+                    &format!(
+                        "silk stroke S{} overlaps the solder-mask opening of pad {}.{} at ({}, {}) mm",
+                        si,
+                        board.comp_ref(p.comp),
+                        p.pin,
+                        format_mm(at.x),
+                        format_mm(at.y)
+                    ),
+                );
+                d.layer = Some(if s.side == Side::Top { "F.SilkS" } else { "B.SilkS" }.to_string());
+                d.at = Some(at);
+                d.actual_nm = Some(0);
+                d.required_nm = Some(mask_e);
+                d.fix = Some(format!(
+                    "move the silkscreen stroke away from pad {}.{} (or remove it)",
+                    board.comp_ref(p.comp),
+                    p.pin
+                ));
+                diags.push(d);
+                dfm_violations += 1;
+                break;
+            }
+        }
+    }
+    // placement overlap (courtyards)
+    for i in 0..board.comps.len() {
+        let a = &board.comps[i];
+        if a.is_port || a.courtyard_max.x <= a.courtyard_min.x {
+            continue;
+        }
+        for j in (i + 1)..board.comps.len() {
+            let b = &board.comps[j];
+            if b.is_port || b.courtyard_max.x <= b.courtyard_min.x || a.side != b.side {
+                continue;
+            }
+            dfm_obligations += 1;
+            if a.courtyard_min.x < b.courtyard_max.x
+                && b.courtyard_min.x < a.courtyard_max.x
+                && a.courtyard_min.y < b.courtyard_max.y
+                && b.courtyard_min.y < a.courtyard_max.y
+            {
+                let ox = (a.courtyard_min.x.max(b.courtyard_min.x) + a.courtyard_max.x.min(b.courtyard_max.x)) / 2;
+                let oy = (a.courtyard_min.y.max(b.courtyard_min.y) + a.courtyard_max.y.min(b.courtyard_max.y)) / 2;
+                let mut d = Diag::new(
+                    "DFM_PLACEMENT_OVERLAP",
+                    "T4_DFM_ENVELOPE",
+                    &format!("courtyards of {} and {} overlap at ({}, {}) mm", a.refdes, b.refdes, format_mm(ox), format_mm(oy)),
+                );
+                d.at = Some(pt(ox, oy));
+                d.fix = Some(format!("move {} or {} so their courtyards do not overlap", a.refdes, b.refdes));
+                diags.push(d);
+                dfm_violations += 1;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ theorem table
+    let drc_total = diags.iter().filter(|d| d.theorem == "T1_DRC_CLEARANCE").count();
+    let t2_total = diags.iter().filter(|d| d.theorem == "T2_LVS_ERC_EQUIVALENCE").count();
+    let t3_total = diags.iter().filter(|d| d.theorem == "T3_POWER_ISOLATION_IPC2221").count();
+    let dfm_total = diags.iter().filter(|d| d.theorem == "T4_DFM_ENVELOPE").count();
+    let erc_total = diags.iter().filter(|d| d.code.starts_with("ERC_")).count();
+    let lvs_total = diags.iter().filter(|d| d.code.starts_with("LVS_") || d.code == "ROUTE_FAILED").count();
+    let ipc_total = diags.iter().filter(|d| d.code.starts_with("IPC2221_")).count();
+    let _ = (drc_violations, erc_violations, lvs_violations, ipc_violations, dfm_violations, power_short);
+
+    let theorems = vec![
+        TheoremResult {
+            id: "T1_DRC_CLEARANCE".to_string(),
+            title: "Electrical zero-short & clearance".to_string(),
+            status: if drc_total == 0 { "PROVED".to_string() } else { "FAILED".to_string() },
+            obligations: drc_obligations,
+            violations: drc_total as u64,
+            method: "sweep-line O((N+K) log N) + exact i128 squared-distance predicates".to_string(),
+        },
+        TheoremResult {
+            id: "T2_LVS_ERC_EQUIVALENCE".to_string(),
+            title: "Physical-to-logical equivalence (LVS/ERC)".to_string(),
+            status: if t2_total == 0 { "PROVED".to_string() } else { "FAILED".to_string() },
+            obligations: erc_obligations + lvs_obligations,
+            violations: t2_total as u64,
+            method: "DSU over copper primitives + SNG net bijection + pin checks".to_string(),
+        },
+        TheoremResult {
+            id: "T3_POWER_ISOLATION_IPC2221".to_string(),
+            title: "Power domain isolation & IPC-2221 ampacity".to_string(),
+            status: if t3_total == 0 { "PROVED".to_string() } else { "FAILED".to_string() },
+            obligations: voltage_pairs + ipc_obligations,
+            violations: t3_total as u64,
+            method: "voltage-domain DSU separation + voltage rating + Q32.32 IPC-2221 width lower bound".to_string(),
+        },
+        TheoremResult {
+            id: "T4_DFM_ENVELOPE".to_string(),
+            title: "Manufacturing envelope compliance (DFM)".to_string(),
+            status: if dfm_total == 0 { "PROVED".to_string() } else { "FAILED".to_string() },
+            obligations: dfm_obligations,
+            violations: dfm_total as u64,
+            method: "exact annular-ring / edge / hole-spacing / silk / courtyard predicates".to_string(),
+        },
+    ];
+
+    sort_by(&mut diags, |a, b| {
+        a.theorem
+            .cmp(&b.theorem)
+            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.net_a.cmp(&b.net_a))
+            .then_with(|| a.net_b.cmp(&b.net_b))
+            .then_with(|| a.at.map(|p| (p.x, p.y)).cmp(&b.at.map(|p| (p.x, p.y))))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+
+    let ok = diags.iter().all(|d| d.severity != "error");
+    Report {
+        ok,
+        parse_ok: true,
+        diags,
+        theorems,
+        drc_violations: drc_total,
+        erc_violations: erc_total,
+        lvs_violations: lvs_total,
+        ipc_violations: ipc_total,
+        dfm_violations: dfm_total,
+        min_clearance_nm: min_clearance,
+        min_ampacity_margin_pct: min_amp_margin_pct,
+    }
+}
+
+fn inward_shift(b: Aabb, w: i64, h: i64, need: i64) -> (i64, i64) {
+    let mut sx = 0i64;
+    let mut sy = 0i64;
+    if b.min_x < need {
+        sx = need - b.min_x;
+    } else if b.max_x > w - need {
+        sx = -(b.max_x - (w - need));
+    }
+    if b.min_y < need {
+        sy = need - b.min_y;
+    } else if b.max_y > h - need {
+        sy = -(b.max_y - (h - need));
+    }
+    if sx == 0 && sy == 0 {
+        sx = need;
+    }
+    (sx, sy)
+}

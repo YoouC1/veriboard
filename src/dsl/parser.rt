@@ -1,0 +1,615 @@
+//! Deterministic LL(1) recursive-descent parser for the VeriBoard DSL.
+//! Every statement begins with a unique keyword, so one token of lookahead
+//! decides every production; clauses are parsed in a fixed keyword loop.
+
+use super::ast::*;
+use super::lexer::{lex, TokKind, Token};
+use crate::kernel::geom::{pt, Point};
+use crate::model::*;
+use crate::sha256::sha256_hex;
+
+struct P {
+    file: String,
+    toks: Vec<Token>,
+    pos: usize,
+}
+
+impl P {
+    fn peek(&self) -> &Token {
+        match self.toks.get(self.pos) {
+            Some(t) => t,
+            None => match self.toks.last() {
+                Some(t) => t,
+                None => unreachable_token(),
+            },
+        }
+    }
+    fn next(&mut self) -> Token {
+        let t = self.peek().clone();
+        if self.pos < self.toks.len() {
+            self.pos += 1;
+        }
+        t
+    }
+    fn span(&self, t: &Token) -> Span {
+        t.span(&self.file)
+    }
+    fn err(&self, t: &Token, msg: &str, fix: &str) -> Diag {
+        let mut d = Diag::new("PARSE_SYNTAX", "PARSE", msg);
+        d.span = Some(self.span(t));
+        d.fix = Some(fix.to_string());
+        d
+    }
+    fn expect_punct(&mut self, p: &str) -> Result<Token, Diag> {
+        let t = self.peek().clone();
+        if t.is_punct(p) {
+            Ok(self.next())
+        } else {
+            Err(self.err(&t, &format!("expected '{}', found '{}'", p, t.text), &format!("insert '{}' here", p)))
+        }
+    }
+    fn expect_kw(&mut self, kw: &str) -> Result<Token, Diag> {
+        let t = self.peek().clone();
+        if t.is_ident(kw) {
+            Ok(self.next())
+        } else {
+            Err(self.err(&t, &format!("expected '{}', found '{}'", kw, t.text), &format!("insert '{}' here", kw)))
+        }
+    }
+    fn expect_ident(&mut self) -> Result<Token, Diag> {
+        let t = self.peek().clone();
+        if t.kind == TokKind::Ident {
+            Ok(self.next())
+        } else {
+            Err(self.err(&t, &format!("expected identifier, found '{}'", t.text), "insert an identifier"))
+        }
+    }
+    fn expect_str(&mut self) -> Result<Token, Diag> {
+        let t = self.peek().clone();
+        if t.kind == TokKind::Str {
+            Ok(self.next())
+        } else {
+            Err(self.err(&t, &format!("expected string literal, found '{}'", t.text), "wrap the text in double quotes"))
+        }
+    }
+    fn expect_num(&mut self) -> Result<Token, Diag> {
+        let t = self.peek().clone();
+        if t.kind == TokKind::Num {
+            Ok(self.next())
+        } else {
+            Err(self.err(&t, &format!("expected number, found '{}'", t.text), "insert a number"))
+        }
+    }
+    fn parse_len(&mut self) -> Result<i64, Diag> {
+        let t = self.expect_num()?;
+        match parse_len_nm(&t.text) {
+            Some(v) => Ok(v),
+            None => Err(self.err(&t, &format!("bad length literal '{}'", t.text), "use a length such as 0.25mm, 300um or 5mil")),
+        }
+    }
+    fn parse_signed_len(&mut self) -> Result<i64, Diag> {
+        let t = self.peek().clone();
+        if t.is_punct("-") {
+            self.next();
+            let v = self.parse_len()?;
+            Ok(-v)
+        } else {
+            self.parse_len()
+        }
+    }
+    fn parse_point(&mut self) -> Result<Point, Diag> {
+        self.expect_punct("(")?;
+        let x = self.parse_signed_len()?;
+        self.expect_punct(",")?;
+        let y = self.parse_signed_len()?;
+        self.expect_punct(")")?;
+        Ok(pt(x, y))
+    }
+    fn parse_int(&mut self) -> Result<i64, Diag> {
+        let t = self.expect_num()?;
+        let digits: String = t.text.chars().take_while(|c| c.is_ascii_digit()).collect();
+        match digits.parse::<i64>() {
+            Ok(v) => Ok(v),
+            Err(_) => Err(self.err(&t, &format!("bad integer '{}'", t.text), "use a plain integer")),
+        }
+    }
+    fn parse_layer(&mut self) -> Result<Layer, Diag> {
+        let t = self.expect_ident()?;
+        let mut name = t.text.clone();
+        if self.peek().is_punct(".") {
+            self.next();
+            let t2 = self.expect_ident()?;
+            name.push('.');
+            name.push_str(&t2.text);
+        }
+        match Layer::from_name(&name) {
+            Some(l) => Ok(l),
+            None => Err(self.err(&t, &format!("unknown layer '{}'", name), "use F.Cu, B.Cu, In1.Cu or In2.Cu")),
+        }
+    }
+    fn parse_side(&mut self) -> Result<Side, Diag> {
+        let t = self.expect_ident()?;
+        let mut name = t.text.clone();
+        if self.peek().is_punct(".") {
+            self.next();
+            let t2 = self.expect_ident()?;
+            name.push('.');
+            name.push_str(&t2.text);
+        }
+        match name.as_str() {
+            "top" | "Top" | "F" | "F.SilkS" | "F.Mask" | "F.Cu" => Ok(Side::Top),
+            "bottom" | "Bottom" | "B" | "B.SilkS" | "B.Mask" | "B.Cu" => Ok(Side::Bottom),
+            _ => Err(self.err(&t, &format!("unknown side '{}'", name), "use top or bottom")),
+        }
+    }
+    fn parse_pinref(&mut self) -> Result<PinRefAst, Diag> {
+        let t = self.expect_ident()?;
+        let span = self.span(&t);
+        if self.peek().is_punct(".") {
+            self.next();
+            let p = self.peek().clone();
+            if p.kind != TokKind::Ident && p.kind != TokKind::Num {
+                return Err(self.err(&p, &format!("expected pin name after '.', found '{}'", p.text), "use REF.PIN, e.g. R1.1"));
+            }
+            self.next();
+            Ok(PinRefAst { comp: Some(t.text.clone()), pin: p.text.clone(), span })
+        } else {
+            Ok(PinRefAst { comp: None, pin: t.text.clone(), span })
+        }
+    }
+    fn parse_net_kind(&mut self) -> Result<NetKind, Diag> {
+        let t = self.expect_ident()?;
+        match t.text.as_str() {
+            "gnd" | "GND" => Ok(NetKind::Gnd),
+            "gpio" => Ok(NetKind::Gpio),
+            "i2c" => Ok(NetKind::I2c),
+            "signal" => Ok(NetKind::Signal),
+            "diff_pair" => {
+                self.expect_punct("(")?;
+                let n = self.expect_num()?;
+                let digits: String = n.text.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                let ohm = parse_decimal_scaled(&digits, 1).unwrap_or(90);
+                self.expect_punct(")")?;
+                Ok(NetKind::DiffPair { ohm })
+            }
+            "power" => {
+                self.expect_punct("(")?;
+                let v = self.expect_num()?;
+                let voltage_mv = match parse_voltage_mv(&v.text) {
+                    Some(x) => x,
+                    None => return Err(self.err(&v, &format!("bad voltage '{}'", v.text), "use e.g. 5V or 3.3V")),
+                };
+                let mut max_current_ma: i64 = 500;
+                let mut delta_t_c: i64 = 10;
+                while self.peek().is_punct(",") {
+                    self.next();
+                    let key = self.expect_ident()?;
+                    self.expect_punct("=")?;
+                    let val = self.expect_num()?;
+                    match key.text.as_str() {
+                        "max_current" => {
+                            max_current_ma = match parse_current_ma(&val.text) {
+                                Some(x) => x,
+                                None => return Err(self.err(&val, &format!("bad current '{}'", val.text), "use e.g. 3000mA or 3A")),
+                            };
+                        }
+                        "delta_t" => {
+                            delta_t_c = match parse_temp_c(&val.text) {
+                                Some(x) => x,
+                                None => return Err(self.err(&val, &format!("bad temperature '{}'", val.text), "use e.g. 10C")),
+                            };
+                        }
+                        _ => {
+                            return Err(self.err(&key, &format!("unknown power option '{}'", key.text), "use max_current= or delta_t="));
+                        }
+                    }
+                }
+                self.expect_punct(")")?;
+                Ok(NetKind::Power { voltage_mv, max_current_ma, delta_t_c })
+            }
+            other => Err(self.err(&t, &format!("unknown net type '{}'", other), "use power(..), gnd, gpio, i2c, signal or diff_pair(90ohm)")),
+        }
+    }
+
+    fn parse_place(&mut self, ast: &mut FileAst) -> Result<(), Diag> {
+        let kw = self.next();
+        let span = self.span(&kw);
+        let refdes = self.expect_ident()?.text;
+        self.expect_punct(":")?;
+        let footprint = self.expect_ident()?.text;
+        let mut value: Option<String> = None;
+        let mut lcsc: Option<String> = None;
+        let mut at: Option<Point> = None;
+        let mut rot: u16 = 0;
+        let mut side = Side::Top;
+        loop {
+            let t = self.peek().clone();
+            if t.kind != TokKind::Ident {
+                break;
+            }
+            match t.text.as_str() {
+                "value" => {
+                    self.next();
+                    if self.peek().is_punct("=") {
+                        self.next();
+                    }
+                    value = Some(self.expect_str()?.text);
+                }
+                "lcsc" => {
+                    self.next();
+                    if self.peek().is_punct("=") {
+                        self.next();
+                    }
+                    lcsc = Some(self.expect_str()?.text);
+                }
+                "at" => {
+                    self.next();
+                    at = Some(self.parse_point()?);
+                }
+                "rot" => {
+                    self.next();
+                    let r = self.parse_int()?;
+                    if r % 90 != 0 {
+                        return Err(self.err(&t, "rotation must be a multiple of 90 degrees", "use rot 0, rot 90, rot 180 or rot 270"));
+                    }
+                    rot = (r.rem_euclid(360)) as u16;
+                }
+                "layer" => {
+                    self.next();
+                    side = self.parse_side()?;
+                }
+                _ => break,
+            }
+        }
+        ast.places.push(PlaceAst { refdes, footprint, value, lcsc, at, rot, side, span });
+        Ok(())
+    }
+
+    fn parse_route(&mut self, ast: &mut FileAst) -> Result<(), Diag> {
+        let kw = self.next();
+        let span = self.span(&kw);
+        let net = self.expect_ident()?.text;
+        let mut from: Option<PinRefAst> = None;
+        let mut to: Option<PinRefAst> = None;
+        if self.peek().is_punct(":") {
+            self.next();
+            from = Some(self.parse_pinref()?);
+            self.expect_punct("->")?;
+            to = Some(self.parse_pinref()?);
+        }
+        let mut through: Vec<Point> = Vec::new();
+        let mut width_nm: Option<i64> = None;
+        let mut layer: Option<Layer> = None;
+        loop {
+            let t = self.peek().clone();
+            if t.kind != TokKind::Ident {
+                break;
+            }
+            match t.text.as_str() {
+                "through" => {
+                    self.next();
+                    self.expect_punct("[")?;
+                    if !self.peek().is_punct("]") {
+                        loop {
+                            through.push(self.parse_point()?);
+                            if self.peek().is_punct(",") {
+                                self.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_punct("]")?;
+                }
+                "width" => {
+                    self.next();
+                    width_nm = Some(self.parse_len()?);
+                }
+                "layer" => {
+                    self.next();
+                    layer = Some(self.parse_layer()?);
+                }
+                _ => break,
+            }
+        }
+        ast.routes.push(RouteAst { net, from, to, through, width_nm, layer, span });
+        Ok(())
+    }
+
+    fn parse_trace(&mut self, ast: &mut FileAst) -> Result<(), Diag> {
+        let kw = self.next();
+        let span = self.span(&kw);
+        let net = self.expect_ident()?.text;
+        self.expect_punct(":")?;
+        let a = self.parse_point()?;
+        self.expect_punct("->")?;
+        let b = self.parse_point()?;
+        let mut width_nm: Option<i64> = None;
+        let mut layer: Option<Layer> = None;
+        loop {
+            let t = self.peek().clone();
+            if t.kind != TokKind::Ident {
+                break;
+            }
+            match t.text.as_str() {
+                "width" => {
+                    self.next();
+                    width_nm = Some(self.parse_len()?);
+                }
+                "layer" => {
+                    self.next();
+                    layer = Some(self.parse_layer()?);
+                }
+                _ => break,
+            }
+        }
+        ast.traces.push(TraceAst { net, a, b, width_nm, layer, span });
+        Ok(())
+    }
+
+    fn parse_via(&mut self, ast: &mut FileAst) -> Result<(), Diag> {
+        let kw = self.next();
+        let span = self.span(&kw);
+        let net = self.expect_ident()?.text;
+        self.expect_kw("at")?;
+        let at = self.parse_point()?;
+        let mut drill_nm: Option<i64> = None;
+        let mut dia_nm: Option<i64> = None;
+        loop {
+            let t = self.peek().clone();
+            if t.kind != TokKind::Ident {
+                break;
+            }
+            match t.text.as_str() {
+                "drill" => {
+                    self.next();
+                    drill_nm = Some(self.parse_len()?);
+                }
+                "dia" => {
+                    self.next();
+                    dia_nm = Some(self.parse_len()?);
+                }
+                _ => break,
+            }
+        }
+        ast.vias.push(ViaAst { net, at, drill_nm, dia_nm, span });
+        Ok(())
+    }
+
+    fn parse_pour(&mut self, ast: &mut FileAst) -> Result<(), Diag> {
+        let kw = self.next();
+        let span = self.span(&kw);
+        let net = self.expect_ident()?.text;
+        let mut layer: Option<Layer> = None;
+        let mut clearance_nm: Option<i64> = None;
+        loop {
+            let t = self.peek().clone();
+            if t.kind != TokKind::Ident {
+                break;
+            }
+            match t.text.as_str() {
+                "layer" => {
+                    self.next();
+                    layer = Some(self.parse_layer()?);
+                }
+                "clearance" => {
+                    self.next();
+                    clearance_nm = Some(self.parse_len()?);
+                }
+                _ => break,
+            }
+        }
+        ast.pours.push(PourAst { net, layer, clearance_nm, span });
+        Ok(())
+    }
+
+    fn parse_text(&mut self, ast: &mut FileAst) -> Result<(), Diag> {
+        let kw = self.next();
+        let span = self.span(&kw);
+        let text = self.expect_str()?.text;
+        self.expect_kw("at")?;
+        let at = self.parse_point()?;
+        let mut font_nm: i64 = 1_000_000;
+        let mut side = Side::Top;
+        loop {
+            let t = self.peek().clone();
+            if t.kind != TokKind::Ident {
+                break;
+            }
+            match t.text.as_str() {
+                "font" => {
+                    self.next();
+                    font_nm = self.parse_len()?;
+                }
+                "layer" => {
+                    self.next();
+                    side = self.parse_side()?;
+                }
+                _ => break,
+            }
+        }
+        ast.texts.push(TextAst { text, at, font_nm, side, span });
+        Ok(())
+    }
+
+    fn parse_stmt(&mut self, ast: &mut FileAst) -> Result<(), Diag> {
+        let t = self.peek().clone();
+        if t.kind != TokKind::Ident {
+            return Err(self.err(&t, &format!("expected a statement keyword, found '{}'", t.text), "start the statement with board, net, place, route, trace, via, pour, hole, text, nc, import, param or port"));
+        }
+        match t.text.as_str() {
+            "fab" => {
+                self.next();
+                let v = self.expect_ident()?;
+                ast.fab = Some(v.text);
+            }
+            "size" => {
+                self.next();
+                let w = self.parse_len()?;
+                let x = self.expect_ident()?;
+                if x.text != "x" && x.text != "X" {
+                    return Err(self.err(&x, "expected 'x' between width and height", "write: size 30mm x 22mm"));
+                }
+                let h = self.parse_len()?;
+                ast.width_nm = Some(w);
+                ast.height_nm = Some(h);
+            }
+            "layers" => {
+                self.next();
+                let n = self.parse_int()?;
+                if n != 2 && n != 4 {
+                    return Err(self.err(&t, "layers must be 2 or 4", "use layers 2 or layers 4"));
+                }
+                ast.layers = Some(n as u8);
+            }
+            "soldermask" => {
+                self.next();
+                let v = self.expect_ident()?;
+                ast.soldermask = Some(v.text);
+            }
+            "title" => {
+                self.next();
+                let v = self.expect_str()?;
+                ast.title = v.text;
+            }
+            "import" => {
+                self.next();
+                let first = self.peek().clone();
+                if first.kind == TokKind::Str {
+                    let path = self.next().text;
+                    let name = path_stem(&path);
+                    ast.imports.push(ImportAst { name, path, span: self.span(&first) });
+                } else {
+                    let name = self.expect_ident()?.text;
+                    let from = self.expect_ident()?;
+                    if from.text != "from" {
+                        return Err(self.err(&from, "expected 'from' in import", "write: import name from \"@blocks/name\""));
+                    }
+                    let p = self.expect_str()?;
+                    ast.imports.push(ImportAst { name, path: p.text, span: self.span(&first) });
+                }
+            }
+            "param" => {
+                self.next();
+                let name = self.expect_ident()?.text;
+                self.expect_punct("=")?;
+                let v = self.expect_num()?;
+                let is_len = v.text.chars().any(|c| c.is_ascii_alphabetic());
+                let value = if is_len {
+                    match parse_len_nm(&v.text) {
+                        Some(x) => x,
+                        None => return Err(self.err(&v, &format!("bad param value '{}'", v.text), "use a number or length")),
+                    }
+                } else {
+                    match parse_decimal_scaled(&v.text, 1) {
+                        Some(x) => x,
+                        None => return Err(self.err(&v, &format!("bad param value '{}'", v.text), "use a number or length")),
+                    }
+                };
+                ast.params.push(ParamAst { name, value, is_len, span: self.span(&v) });
+            }
+            "port" => {
+                self.next();
+                let name = self.expect_ident()?.text;
+                self.expect_punct(":")?;
+                let kind = self.parse_net_kind()?;
+                self.expect_kw("at")?;
+                let at = self.parse_point()?;
+                ast.ports.push(PortAst { name, kind, at, span: self.span(&t) });
+            }
+            "net" => {
+                self.next();
+                let name = self.expect_ident()?.text;
+                let kind = self.parse_net_kind()?;
+                self.expect_punct("{")?;
+                let mut pins: Vec<PinRefAst> = Vec::new();
+                if !self.peek().is_punct("}") {
+                    loop {
+                        pins.push(self.parse_pinref()?);
+                        if self.peek().is_punct(",") {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.expect_punct("}")?;
+                ast.nets.push(NetAst { name, kind, pins, span: self.span(&t) });
+            }
+            "place" => self.parse_place(ast)?,
+            "route" => self.parse_route(ast)?,
+            "trace" => self.parse_trace(ast)?,
+            "via" => self.parse_via(ast)?,
+            "pour" => self.parse_pour(ast)?,
+            "hole" => {
+                self.next();
+                self.expect_kw("at")?;
+                let at = self.parse_point()?;
+                self.expect_kw("drill")?;
+                let drill_nm = self.parse_len()?;
+                ast.holes.push(HoleAst { at, drill_nm, span: self.span(&t) });
+            }
+            "text" => self.parse_text(ast)?,
+            "nc" => {
+                self.next();
+                loop {
+                    ast.ncs.push(self.parse_pinref()?);
+                    if self.peek().is_punct(",") {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            other => {
+                return Err(self.err(&t, &format!("unknown statement '{}'", other), "see `veriboard spec` for the statement list"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unreachable_token() -> &'static Token {
+    static EOF: std::sync::OnceLock<Token> = std::sync::OnceLock::new();
+    EOF.get_or_init(|| Token { kind: TokKind::Eof, text: String::new(), line: 1, col: 1, len: 0 })
+}
+
+fn path_stem(path: &str) -> String {
+    let p = path.trim_end_matches('/');
+    let last = p.rsplit('/').next().unwrap_or(p);
+    last.strip_suffix(".vb").unwrap_or(last).to_string()
+}
+
+pub fn parse_file(file: &str, src: &str) -> Result<FileAst, Diag> {
+    let toks = lex(file, src)?;
+    let mut p = P { file: file.to_string(), toks, pos: 0 };
+    let kw = p.peek().clone();
+    let kind = if kw.is_ident("board") {
+        FileKind::Board
+    } else if kw.is_ident("block") {
+        FileKind::Block
+    } else {
+        return Err(p.err(&kw, "a VeriBoard file must start with `board NAME {` or `block NAME {`", "add a board or block header"));
+    };
+    p.next();
+    let name = p.expect_ident()?.text;
+    p.expect_punct("{")?;
+    let hash = sha256_hex(src.as_bytes());
+    let mut ast = FileAst::new(kind, &name, file, &hash);
+    loop {
+        let t = p.peek().clone();
+        if t.kind == TokKind::Eof {
+            return Err(p.err(&t, "unexpected end of file: missing '}'", "close the board or block with '}'"));
+        }
+        if t.is_punct("}") {
+            p.next();
+            break;
+        }
+        p.parse_stmt(&mut ast)?;
+    }
+    let tail = p.peek().clone();
+    if tail.kind != TokKind::Eof {
+        return Err(p.err(&tail, &format!("unexpected token '{}' after the closing brace", tail.text), "remove the extra text"));
+    }
+    Ok(ast)
+}

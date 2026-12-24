@@ -1,0 +1,18 @@
+//! Built-in Verified Circuit Blocks embedded in the single binary.
+//! The same files live in `blocks/*.vb` and are the source of truth; the
+//! loader prefers `<blocks_dir>/<name>.vb` when present and falls back here.
+
+pub fn builtin_block(name: &str) -> Option<&'static str> {
+    match name {
+        "usb_c_pd_sink" => Some(include_str!("../../../blocks/usb_c_pd_sink.vb")),
+        "esp32_s3_core" => Some(include_str!("../../../blocks/esp32_s3_core.vb")),
+        "ldo_3v3_low_noise" => Some(include_str!("../../../blocks/ldo_3v3_low_noise.vb")),
+        "dual_h_bridge" => Some(include_str!("../../../blocks/dual_h_bridge.vb")),
+        "i2c_sensor_hub" => Some(include_str!("../../../blocks/i2c_sensor_hub.vb")),
+        _ => None,
+    }
+}
+
+pub fn builtin_block_names() -> Vec<&'static str> {
+    vec!["usb_c_pd_sink", "esp32_s3_core", "ldo_3v3_low_noise", "dual_h_bridge", "i2c_sensor_hub"]
+}

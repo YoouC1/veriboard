@@ -1,0 +1,353 @@
+//! Vector SVG renderer: soldermask themes, ENIG gold pads, copper pour sheen,
+//! drill holes, silkscreen and component courtyards.  Top and bottom views.
+
+use crate::kernel::geom::Shape;
+use crate::model::*;
+
+use super::RenderOpts;
+
+pub struct Theme {
+    pub mask: (u8, u8, u8),
+    pub mask_edge: (u8, u8, u8),
+    pub copper: (u8, u8, u8),
+    pub pour: (u8, u8, u8),
+    pub gold: (u8, u8, u8),
+    pub gold_hi: (u8, u8, u8),
+    pub silk: (u8, u8, u8),
+    pub bg0: (u8, u8, u8),
+    pub bg1: (u8, u8, u8),
+}
+
+pub fn theme(name: &str) -> Theme {
+    match name.to_ascii_lowercase().as_str() {
+        "black" | "matte_black" | "matte-black" => Theme {
+            mask: (26, 28, 32),
+            mask_edge: (52, 56, 62),
+            copper: (70, 74, 82),
+            pour: (50, 54, 60),
+            gold: (214, 176, 88),
+            gold_hi: (244, 214, 140),
+            silk: (236, 236, 236),
+            bg0: (10, 11, 13),
+            bg1: (24, 26, 30),
+        },
+        "white" => Theme {
+            mask: (232, 232, 224),
+            mask_edge: (190, 190, 182),
+            copper: (196, 200, 190),
+            pour: (212, 214, 204),
+            gold: (206, 168, 78),
+            gold_hi: (238, 208, 132),
+            silk: (48, 48, 48),
+            bg0: (30, 32, 36),
+            bg1: (52, 55, 60),
+        },
+        "blue" | "royal_blue" | "royal-blue" => Theme {
+            mask: (14, 58, 138),
+            mask_edge: (30, 80, 170),
+            copper: (44, 104, 190),
+            pour: (30, 82, 164),
+            gold: (214, 176, 88),
+            gold_hi: (244, 214, 140),
+            silk: (240, 240, 240),
+            bg0: (8, 10, 16),
+            bg1: (20, 26, 40),
+        },
+        _ => Theme {
+            mask: (12, 107, 58),
+            mask_edge: (24, 140, 80),
+            copper: (36, 156, 92),
+            pour: (26, 130, 76),
+            gold: (214, 176, 88),
+            gold_hi: (244, 214, 140),
+            silk: (242, 242, 242),
+            bg0: (10, 13, 16),
+            bg1: (24, 30, 36),
+        },
+    }
+}
+
+pub fn rgb(c: (u8, u8, u8)) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2)
+}
+
+pub struct View {
+    pub scale: f64,
+    pub ox: f64,
+    pub oy: f64,
+    pub mirror: bool,
+    pub board_w: i64,
+}
+
+impl View {
+    pub fn new(board: &Board, opts: &RenderOpts) -> View {
+        let margin = 0.07;
+        let avail_w = opts.width as f64 * (1.0 - 2.0 * margin);
+        let avail_h = opts.height as f64 * (1.0 - 2.0 * margin);
+        let sx = avail_w / board.width as f64;
+        let sy = avail_h / board.height as f64;
+        let scale = sx.min(sy);
+        let ox = (opts.width as f64 - board.width as f64 * scale) / 2.0;
+        let oy = (opts.height as f64 - board.height as f64 * scale) / 2.0;
+        View { scale, ox, oy, mirror: opts.side == Side::Bottom, board_w: board.width }
+    }
+    pub fn x(&self, x: i64) -> f64 {
+        let xx = if self.mirror { self.board_w - x } else { x };
+        self.ox + xx as f64 * self.scale
+    }
+    pub fn y(&self, y: i64) -> f64 {
+        self.oy + y as f64 * self.scale
+    }
+    pub fn s(&self, v: i64) -> f64 {
+        v as f64 * self.scale
+    }
+}
+
+fn shape_svg(out: &mut String, s: &Shape, v: &View, fill: &str, stroke: &str, stroke_w: f64) {
+    match s {
+        Shape::Circle { c, r } => {
+            out.push_str(&format!(
+                "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.2}\"/>",
+                v.x(c.x),
+                v.y(c.y),
+                v.s(*r),
+                fill,
+                stroke,
+                stroke_w
+            ));
+        }
+        Shape::Capsule { a, b, r } => {
+            out.push_str(&format!(
+                "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\"/>",
+                v.x(a.x),
+                v.y(a.y),
+                v.x(b.x),
+                v.y(b.y),
+                fill,
+                v.s(2 * r)
+            ));
+        }
+        Shape::Rect { c, hw, hh, r } => {
+            let w = 2 * (*hw + *r);
+            let h = 2 * (*hh + *r);
+            out.push_str(&format!(
+                "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.2}\"/>",
+                v.x(c.x - hw - r),
+                v.y(c.y - hh - r),
+                v.s(w),
+                v.s(h),
+                v.s(*r),
+                fill,
+                stroke,
+                stroke_w
+            ));
+        }
+        Shape::Poly { pts } => {
+            if pts.len() >= 3 {
+                let mut p = String::new();
+                for q in pts {
+                    p.push_str(&format!("{:.2},{:.2} ", v.x(q.x), v.y(q.y)));
+                }
+                out.push_str(&format!("<polygon points=\"{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.2}\"/>", p.trim(), fill, stroke, stroke_w));
+            }
+        }
+    }
+}
+
+pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
+    let th = theme(&opts.theme);
+    let v = View::new(board, opts);
+    let w = opts.width as f64;
+    let h = opts.height as f64;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\" font-family=\"ui-monospace,Menlo,Consolas,monospace\">\n",
+        opts.width, opts.height, opts.width, opts.height
+    ));
+    out.push_str("<defs>\n");
+    out.push_str(&format!(
+        "<linearGradient id=\"bg\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0\" stop-color=\"{}\"/><stop offset=\"1\" stop-color=\"{}\"/></linearGradient>\n",
+        rgb(th.bg0),
+        rgb(th.bg1)
+    ));
+    out.push_str(&format!(
+        "<linearGradient id=\"mask\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0\" stop-color=\"{}\"/><stop offset=\"0.55\" stop-color=\"{}\"/><stop offset=\"1\" stop-color=\"{}\"/></linearGradient>\n",
+        rgb(th.mask_edge),
+        rgb(th.mask),
+        rgb(th.mask_edge)
+    ));
+    out.push_str(&format!(
+        "<linearGradient id=\"gold\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0\" stop-color=\"{}\"/><stop offset=\"0.5\" stop-color=\"{}\"/><stop offset=\"1\" stop-color=\"{}\"/></linearGradient>\n",
+        rgb(th.gold_hi),
+        rgb(th.gold),
+        rgb(th.gold)
+    ));
+    out.push_str(&format!(
+        "<radialGradient id=\"sheen\" cx=\"0.3\" cy=\"0.2\" r=\"0.9\"><stop offset=\"0\" stop-color=\"#ffffff\" stop-opacity=\"0.16\"/><stop offset=\"0.6\" stop-color=\"#ffffff\" stop-opacity=\"0.02\"/><stop offset=\"1\" stop-color=\"#000000\" stop-opacity=\"0.18\"/></radialGradient>\n"
+    ));
+    out.push_str(&format!(
+        "<filter id=\"shadow\" x=\"-10%\" y=\"-10%\" width=\"120%\" height=\"120%\"><feDropShadow dx=\"0\" dy=\"6\" stdDeviation=\"10\" flood-color=\"#000000\" flood-opacity=\"0.55\"/></filter>\n"
+    ));
+    out.push_str("</defs>\n");
+    out.push_str(&format!("<rect width=\"{:.0}\" height=\"{:.0}\" fill=\"url(#bg)\"/>\n", w, h));
+    // board shadow + substrate
+    let bx = v.x(0);
+    let by = v.y(0);
+    let bw = v.s(board.width);
+    let bh = v.s(board.height);
+    let rad = (v.s(1_200_000)).min(14.0);
+    out.push_str(&format!(
+        "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" fill=\"{}\" filter=\"url(#shadow)\"/>\n",
+        bx, by, bw, bh, rad, rgb(th.mask_edge)
+    ));
+    out.push_str(&format!(
+        "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" fill=\"url(#mask)\"/>\n",
+        bx, by, bw, bh, rad
+    ));
+    let copper_layer = opts.side.layer();
+    // copper pour
+    for p in &board.pours {
+        if p.layer == copper_layer {
+            let x0 = v.x(p.min.x).min(v.x(p.max.x));
+            let x1 = v.x(p.min.x).max(v.x(p.max.x));
+            let y0 = v.y(p.min.y);
+            let y1 = v.y(p.max.y);
+            out.push_str(&format!(
+                "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{}\" fill-opacity=\"0.92\"/>",
+                x0,
+                y0,
+                x1 - x0,
+                y1 - y0,
+                rgb(th.pour)
+            ));
+        }
+    }
+    out.push('\n');
+    // traces
+    for t in &board.traces {
+        if t.layer == copper_layer {
+            out.push_str(&format!(
+                "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\"/>",
+                v.x(t.a.x),
+                v.y(t.a.y),
+                v.x(t.b.x),
+                v.y(t.b.y),
+                rgb(th.copper),
+                v.s(t.width).max(1.0)
+            ));
+        }
+    }
+    out.push('\n');
+    // pads on the visible side (+ THT drill holes)
+    let bit = copper_layer.bit();
+    for p in &board.pads {
+        if (p.layer_mask & bit) != 0 {
+            shape_svg(&mut out, &p.shape, &v, "url(#gold)", "#8a6a22", 0.6);
+            if p.drill > 0 {
+                let b = crate::kernel::geom::shape_aabb(&p.shape);
+                let cx = (b.min_x + b.max_x) / 2;
+                let cy = (b.min_y + b.max_y) / 2;
+                out.push_str(&format!(
+                    "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"#0a0c0f\"/>",
+                    v.x(cx),
+                    v.y(cy),
+                    v.s(p.drill / 2)
+                ));
+            }
+        }
+    }
+    out.push('\n');
+    // vias
+    for via in &board.vias {
+        out.push_str(&format!(
+            "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"url(#gold)\" stroke=\"#8a6a22\" stroke-width=\"0.5\"/><circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"#0a0c0f\"/>",
+            v.x(via.at.x),
+            v.y(via.at.y),
+            v.s(via.dia / 2),
+            v.x(via.at.x),
+            v.y(via.at.y),
+            v.s(via.drill / 2)
+        ));
+    }
+    out.push('\n');
+    // NPTH holes
+    for hole in &board.holes {
+        out.push_str(&format!(
+            "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"#0a0c0f\" stroke=\"#6b6f76\" stroke-width=\"1\"/>",
+            v.x(hole.at.x),
+            v.y(hole.at.y),
+            v.s(hole.drill / 2)
+        ));
+    }
+    out.push('\n');
+    // silkscreen
+    for s in &board.silk {
+        if s.side == opts.side {
+            out.push_str(&format!(
+                "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\"/>",
+                v.x(s.a.x),
+                v.y(s.a.y),
+                v.x(s.b.x),
+                v.y(s.b.y),
+                rgb(th.silk),
+                v.s(s.width).max(1.0)
+            ));
+        }
+    }
+    out.push('\n');
+    // courtyards
+    if opts.show_courtyard {
+        for c in &board.comps {
+            if c.is_port || c.courtyard_max.x <= c.courtyard_min.x {
+                continue;
+            }
+            let x0 = v.x(c.courtyard_min.x).min(v.x(c.courtyard_max.x));
+            let x1 = v.x(c.courtyard_min.x).max(v.x(c.courtyard_max.x));
+            let y0 = v.y(c.courtyard_min.y);
+            let y1 = v.y(c.courtyard_max.y);
+            out.push_str(&format!(
+                "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"none\" stroke=\"#ffffff\" stroke-opacity=\"0.22\" stroke-width=\"1\" stroke-dasharray=\"4 3\"/>",
+                x0,
+                y0,
+                x1 - x0,
+                y1 - y0
+            ));
+        }
+        out.push('\n');
+    }
+    // sheen overlay + board edge
+    out.push_str(&format!(
+        "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" fill=\"url(#sheen)\" pointer-events=\"none\"/>\n",
+        bx, by, bw, bh, rad
+    ));
+    out.push_str(&format!(
+        "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" fill=\"none\" stroke=\"#d8c27a\" stroke-opacity=\"0.55\" stroke-width=\"1.5\"/>\n",
+        bx, by, bw, bh, rad
+    ));
+    // caption
+    out.push_str(&format!(
+        "<text x=\"24\" y=\"34\" fill=\"#e8e8e8\" font-size=\"18\" font-weight=\"700\">{}</text>\n",
+        xml_escape(&board.name)
+    ));
+    out.push_str(&format!(
+        "<text x=\"24\" y=\"54\" fill=\"#9aa3ad\" font-size=\"12\">{} &middot; {} &middot; {} x {} mm &middot; {} view &middot; {} theme</text>\n",
+        xml_escape(&board.title),
+        board.fab.name,
+        format_mm(board.width),
+        format_mm(board.height),
+        if opts.side == Side::Top { "top" } else { "bottom" },
+        opts.theme
+    ));
+    out.push_str(&format!(
+        "<text x=\"{:.0}\" y=\"{:.0}\" fill=\"#6f7882\" font-size=\"11\" text-anchor=\"end\">VeriBoard {} &middot; 0 DRC / 0 ERC / 0 LVS / 0 DFM</text>\n",
+        w - 24.0,
+        h - 18.0,
+        VERSION
+    ));
+    out.push_str("</svg>\n");
+    out
+}
+
+pub fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}

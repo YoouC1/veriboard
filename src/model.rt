@@ -1,0 +1,786 @@
+//! Core data model shared by the DSL, engine, exporters, renderer and MCP server.
+
+pub use crate::kernel::sort::sort_by;
+use crate::kernel::geom::{pt, rotate_point, shape_aabb, shape_rotate, shape_translate, Aabb, Point, Shape};
+
+pub const VERSION: &str = "0.1.0";
+pub const SCHEMA_CERT: &str = "veriboard.cert/v1";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
+pub enum Layer {
+    FCu,
+    In1Cu,
+    In2Cu,
+    BCu,
+}
+
+impl Layer {
+    pub fn index(self) -> usize {
+        match self {
+            Layer::FCu => 0,
+            Layer::In1Cu => 1,
+            Layer::In2Cu => 2,
+            Layer::BCu => 3,
+        }
+    }
+    pub fn bit(self) -> u8 {
+        1u8 << self.index()
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Layer::FCu => "F.Cu",
+            Layer::In1Cu => "In1.Cu",
+            Layer::In2Cu => "In2.Cu",
+            Layer::BCu => "B.Cu",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Layer> {
+        match s.trim() {
+            "F.Cu" | "F" | "top" | "Top" | "front" => Some(Layer::FCu),
+            "B.Cu" | "B" | "bottom" | "Bottom" | "back" => Some(Layer::BCu),
+            "In1.Cu" | "In1" => Some(Layer::In1Cu),
+            "In2.Cu" | "In2" => Some(Layer::In2Cu),
+            _ => None,
+        }
+    }
+    pub fn is_external(self) -> bool {
+        matches!(self, Layer::FCu | Layer::BCu)
+    }
+    pub fn all_for(layer_count: u8) -> Vec<Layer> {
+        if layer_count >= 4 {
+            vec![Layer::FCu, Layer::In1Cu, Layer::In2Cu, Layer::BCu]
+        } else {
+            vec![Layer::FCu, Layer::BCu]
+        }
+    }
+    pub fn copper_mask(layer_count: u8) -> u8 {
+        if layer_count >= 4 {
+            0b1111
+        } else {
+            0b1001
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Side {
+    Top,
+    Bottom,
+}
+
+impl Side {
+    pub fn name(self) -> &'static str {
+        match self {
+            Side::Top => "Top",
+            Side::Bottom => "Bottom",
+        }
+    }
+    pub fn layer(self) -> Layer {
+        match self {
+            Side::Top => Layer::FCu,
+            Side::Bottom => Layer::BCu,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum NetKind {
+    Power { voltage_mv: i64, max_current_ma: i64, delta_t_c: i64 },
+    Gnd,
+    Signal,
+    Gpio,
+    I2c,
+    DiffPair { ohm: i64 },
+}
+
+impl NetKind {
+    pub fn voltage_mv(&self) -> i64 {
+        match self {
+            NetKind::Power { voltage_mv, .. } => *voltage_mv,
+            NetKind::Gnd => 0,
+            _ => -1,
+        }
+    }
+    pub fn max_current_ma(&self) -> i64 {
+        match self {
+            NetKind::Power { max_current_ma, .. } => *max_current_ma,
+            _ => 0,
+        }
+    }
+    pub fn delta_t_c(&self) -> i64 {
+        match self {
+            NetKind::Power { delta_t_c, .. } => *delta_t_c,
+            _ => 10,
+        }
+    }
+    pub fn is_power(&self) -> bool {
+        matches!(self, NetKind::Power { .. })
+    }
+    pub fn is_ground(&self) -> bool {
+        matches!(self, NetKind::Gnd)
+    }
+    pub fn label(&self) -> String {
+        match self {
+            NetKind::Power { voltage_mv, max_current_ma, delta_t_c } => {
+                format!("power({}V, max_current={}mA, delta_t={}C)", format_mv(*voltage_mv), max_current_ma, delta_t_c)
+            }
+            NetKind::Gnd => "gnd".to_string(),
+            NetKind::Signal => "signal".to_string(),
+            NetKind::Gpio => "gpio".to_string(),
+            NetKind::I2c => "i2c".to_string(),
+            NetKind::DiffPair { ohm } => format!("diff_pair({}ohm)", ohm),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FabProfile {
+    pub name: String,
+    pub layers_max: u8,
+    pub min_trace_nm: i64,
+    pub min_clearance_nm: i64,
+    pub min_drill_nm: i64,
+    pub min_annular_ring_nm: i64,
+    pub min_hole_to_hole_nm: i64,
+    pub edge_clearance_nm: i64,
+    pub silk_edge_clearance_nm: i64,
+    pub silk_min_width_nm: i64,
+    pub mask_expansion_nm: i64,
+    pub copper_oz_x100: i64,
+    pub thickness_mm_x100: i64,
+    pub via_drill_nm: i64,
+    pub via_dia_nm: i64,
+    pub default_trace_nm: i64,
+    pub default_power_trace_nm: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub len: u32,
+}
+
+impl Span {
+    pub fn new(file: &str, line: u32, col: u32, len: u32) -> Span {
+        Span { file: file.to_string(), line, col, len }
+    }
+    pub fn none() -> Span {
+        Span { file: String::new(), line: 0, col: 0, len: 0 }
+    }
+    pub fn is_some(&self) -> bool {
+        self.line > 0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PinInst {
+    pub name: String,
+    pub pads: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Component {
+    pub refdes: String,
+    pub footprint: String,
+    pub value: String,
+    pub lcsc: String,
+    pub at: Point,
+    pub rot: u16,
+    pub side: Side,
+    pub block: Option<String>,
+    pub pins: Vec<PinInst>,
+    pub body_min: Point,
+    pub body_max: Point,
+    pub courtyard_min: Point,
+    pub courtyard_max: Point,
+    pub span: Option<Span>,
+    pub is_port: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Pad {
+    pub comp: usize,
+    pub pin: String,
+    pub net: Option<usize>,
+    pub layer_mask: u8,
+    pub shape: Shape,
+    pub drill: i64,
+    pub is_tht: bool,
+    pub mask_open: bool,
+    pub paste: bool,
+    pub mech: bool,
+    pub vmax_mv: i64,
+    pub required: bool,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Trace {
+    pub net: usize,
+    pub layer: Layer,
+    pub a: Point,
+    pub b: Point,
+    pub width: i64,
+    pub span: Option<Span>,
+    pub explicit: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Via {
+    pub net: usize,
+    pub at: Point,
+    pub drill: i64,
+    pub dia: i64,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PourRect {
+    pub net: usize,
+    pub layer: Layer,
+    pub min: Point,
+    pub max: Point,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SilkKind {
+    Outline,
+    Text,
+    Polarity,
+}
+
+#[derive(Clone, Debug)]
+pub struct SilkStroke {
+    pub side: Side,
+    pub a: Point,
+    pub b: Point,
+    pub width: i64,
+    pub kind: SilkKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct Hole {
+    pub at: Point,
+    pub drill: i64,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub enum CopperKind {
+    Pad(usize),
+    Trace(usize),
+    Via(usize),
+    Pour(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct Copper {
+    pub kind: CopperKind,
+    pub net: Option<usize>,
+    pub layer_mask: u8,
+    pub shape: Shape,
+    pub aabb: Aabb,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Net {
+    pub name: String,
+    pub kind: NetKind,
+    pub pins: Vec<(usize, String)>,
+    pub pour_layer: Option<Layer>,
+    pub pour_clearance_nm: i64,
+    pub route_width_nm: Option<i64>,
+    pub route_layer: Option<Layer>,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SngPinRef {
+    pub comp: String,
+    pub pin: String,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SngNet {
+    pub name: String,
+    pub kind: NetKind,
+    pub pins: Vec<SngPinRef>,
+    pub pour_layer: Option<Layer>,
+    pub pour_clearance_nm: i64,
+    pub route_width_nm: Option<i64>,
+    pub route_layer: Option<Layer>,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SngComp {
+    pub refdes: String,
+    pub footprint: String,
+    pub value: String,
+    pub lcsc: String,
+    pub at: Point,
+    pub rot: u16,
+    pub side: Side,
+    pub pins: Vec<String>,
+    pub span: Option<Span>,
+    pub is_block_instance: bool,
+    pub block_name: String,
+    pub port_positions: Vec<(String, Point)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SngPort {
+    pub name: String,
+    pub kind: NetKind,
+    pub at: Point,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SngKind {
+    Board,
+    Block,
+}
+
+#[derive(Clone, Debug)]
+pub struct SngTrace {
+    pub net: String,
+    pub a: Point,
+    pub b: Point,
+    pub width_nm: Option<i64>,
+    pub layer: Option<Layer>,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SngVia {
+    pub net: String,
+    pub at: Point,
+    pub drill_nm: Option<i64>,
+    pub dia_nm: Option<i64>,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SngHole {
+    pub at: Point,
+    pub drill_nm: i64,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SngText {
+    pub text: String,
+    pub at: Point,
+    pub font_nm: i64,
+    pub side: Side,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SngRoute {
+    pub net: String,
+    pub from: Option<(String, String)>,
+    pub to: Option<(String, String)>,
+    pub through: Vec<Point>,
+    pub width_nm: Option<i64>,
+    pub layer: Option<Layer>,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sng {
+    pub name: String,
+    pub title: String,
+    pub kind: SngKind,
+    pub fab_name: String,
+    pub width_nm: i64,
+    pub height_nm: i64,
+    pub layer_count: u8,
+    pub soldermask: String,
+    pub comps: Vec<SngComp>,
+    pub nets: Vec<SngNet>,
+    pub params: Vec<(String, i64)>,
+    pub routes: Vec<SngRoute>,
+    pub traces: Vec<SngTrace>,
+    pub vias: Vec<SngVia>,
+    pub holes: Vec<SngHole>,
+    pub texts: Vec<SngText>,
+    pub ncs: Vec<SngPinRef>,
+    pub ports: Vec<SngPort>,
+    pub source_file: String,
+    pub source_hash: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Metrics {
+    pub components: usize,
+    pub pads: usize,
+    pub nets: usize,
+    pub traces: usize,
+    pub vias: usize,
+    pub pours: usize,
+    pub holes: usize,
+    pub copper_primitives: usize,
+    pub total_trace_len_nm: i64,
+    pub board_area_mm2_x100: i64,
+    pub min_clearance_nm: i64,
+    pub min_ampacity_margin_pct: i64,
+    pub drc_pairs_checked: u64,
+    pub compile_ms_x100: i64,
+    pub verify_ms_x100: i64,
+    pub export_ms_x100: i64,
+    pub render_ms_x100: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RouteFailure {
+    pub net: String,
+    pub pin: String,
+    pub at: Point,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Board {
+    pub name: String,
+    pub title: String,
+    pub kind: SngKind,
+    pub fab: FabProfile,
+    pub width: i64,
+    pub height: i64,
+    pub layer_count: u8,
+    pub soldermask: String,
+    pub sng: Sng,
+    pub comps: Vec<Component>,
+    pub nets: Vec<Net>,
+    pub pads: Vec<Pad>,
+    pub traces: Vec<Trace>,
+    pub vias: Vec<Via>,
+    pub pours: Vec<PourRect>,
+    pub silk: Vec<SilkStroke>,
+    pub holes: Vec<Hole>,
+    pub copper: Vec<Copper>,
+    pub route_failures: Vec<RouteFailure>,
+    pub metrics: Metrics,
+}
+
+impl Board {
+    pub fn copper_layers(&self) -> Vec<Layer> {
+        Layer::all_for(self.layer_count)
+    }
+    pub fn net_name(&self, net: Option<usize>) -> String {
+        match net {
+            Some(i) => match self.nets.get(i) {
+                Some(n) => n.name.clone(),
+                None => format!("net#{}", i),
+            },
+            None => "NC".to_string(),
+        }
+    }
+    pub fn comp_ref(&self, idx: usize) -> String {
+        match self.comps.get(idx) {
+            Some(c) => c.refdes.clone(),
+            None => format!("comp#{}", idx),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Diag {
+    pub code: String,
+    pub theorem: String,
+    pub severity: String,
+    pub message: String,
+    pub layer: Option<String>,
+    pub net_a: Option<String>,
+    pub net_b: Option<String>,
+    pub at: Option<Point>,
+    pub actual_nm: Option<i64>,
+    pub required_nm: Option<i64>,
+    pub span: Option<Span>,
+    pub fix: Option<String>,
+    pub extra: Vec<(String, String)>,
+}
+
+impl Diag {
+    pub fn new(code: &str, theorem: &str, message: &str) -> Diag {
+        Diag {
+            code: code.to_string(),
+            theorem: theorem.to_string(),
+            severity: "error".to_string(),
+            message: message.to_string(),
+            layer: None,
+            net_a: None,
+            net_b: None,
+            at: None,
+            actual_nm: None,
+            required_nm: None,
+            span: None,
+            fix: None,
+            extra: Vec::new(),
+        }
+    }
+    pub fn with_layer(mut self, l: &str) -> Diag {
+        self.layer = Some(l.to_string());
+        self
+    }
+    pub fn with_nets(mut self, a: &str, b: &str) -> Diag {
+        self.net_a = Some(a.to_string());
+        self.net_b = Some(b.to_string());
+        self
+    }
+    pub fn with_at(mut self, p: Point) -> Diag {
+        self.at = Some(p);
+        self
+    }
+    pub fn with_actual_required(mut self, actual_nm: i64, required_nm: i64) -> Diag {
+        self.actual_nm = Some(actual_nm);
+        self.required_nm = Some(required_nm);
+        self
+    }
+    pub fn with_span(mut self, s: Option<Span>) -> Diag {
+        self.span = s;
+        self
+    }
+    pub fn with_fix(mut self, f: &str) -> Diag {
+        self.fix = Some(f.to_string());
+        self
+    }
+    pub fn with_extra(mut self, k: &str, v: &str) -> Diag {
+        self.extra.push((k.to_string(), v.to_string()));
+        self
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TheoremResult {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub obligations: u64,
+    pub violations: u64,
+    pub method: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub ok: bool,
+    pub parse_ok: bool,
+    pub diags: Vec<Diag>,
+    pub theorems: Vec<TheoremResult>,
+    pub drc_violations: usize,
+    pub erc_violations: usize,
+    pub lvs_violations: usize,
+    pub ipc_violations: usize,
+    pub dfm_violations: usize,
+    pub min_clearance_nm: i64,
+    pub min_ampacity_margin_pct: i64,
+}
+
+impl Report {
+    pub fn error_count(&self) -> usize {
+        self.diags.iter().filter(|d| d.severity == "error").count()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers (integer-only, deterministic)
+// ---------------------------------------------------------------------------
+
+/// Format nanometres as millimetres with 3 decimals: 12_500_000 -> "12.500".
+pub fn format_mm(nm: i64) -> String {
+    let neg = nm < 0;
+    let a = if neg { nm.saturating_neg() } else { nm };
+    let whole = a / 1_000_000;
+    let frac = (a % 1_000_000) / 1_000; // micrometres
+    if neg {
+        format!("-{}.{:03}", whole, frac)
+    } else {
+        format!("{}.{:03}", whole, frac)
+    }
+}
+
+/// Format nanometres as micrometres with 3 decimals: 50_000 -> "50.000".
+pub fn format_um(nm: i64) -> String {
+    let neg = nm < 0;
+    let a = if neg { nm.saturating_neg() } else { nm };
+    let whole = a / 1_000;
+    let frac = a % 1_000;
+    if neg {
+        format!("-{}.{:03}", whole, frac)
+    } else {
+        format!("{}.{:03}", whole, frac)
+    }
+}
+
+/// Format millivolts as volts: 3300 -> "3.3", 20000 -> "20".
+pub fn format_mv(mv: i64) -> String {
+    let neg = mv < 0;
+    let a = if neg { mv.saturating_neg() } else { mv };
+    let whole = a / 1000;
+    let frac = a % 1000;
+    let mut s = if frac == 0 {
+        format!("{}", whole)
+    } else if frac % 100 == 0 {
+        format!("{}.{}", whole, frac / 100)
+    } else if frac % 10 == 0 {
+        format!("{}.{:02}", whole, frac / 10)
+    } else {
+        format!("{}.{:03}", whole, frac)
+    };
+    if neg {
+        s = format!("-{}", s);
+    }
+    s
+}
+
+/// Parse a length literal into nanometres.  Accepts mm, um, nm, mil, in.
+pub fn parse_len_nm(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    let (num, mult) = if let Some(v) = lower.strip_suffix("mm") {
+        (v, 1_000_000i64)
+    } else if let Some(v) = lower.strip_suffix("um") {
+        (v, 1_000i64)
+    } else if let Some(v) = lower.strip_suffix("nm") {
+        (v, 1i64)
+    } else if let Some(v) = lower.strip_suffix("mil") {
+        (v, 25_400i64)
+    } else if let Some(v) = lower.strip_suffix("in") {
+        (v, 25_400_000i64)
+    } else {
+        (lower.as_str(), 1_000_000i64)
+    };
+    parse_decimal_scaled(num.trim(), mult)
+}
+
+/// Parse a decimal number string (no exponent) multiplied by `mult` exactly.
+pub fn parse_decimal_scaled(s: &str, mult: i64) -> Option<i64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (neg, body) = if let Some(v) = t.strip_prefix('-') {
+        (true, v)
+    } else if let Some(v) = t.strip_prefix('+') {
+        (false, v)
+    } else {
+        (false, t)
+    };
+    let mut parts = body.split('.');
+    let int_part = parts.next().unwrap_or("");
+    let frac_part = parts.next().unwrap_or("");
+    if parts.next().is_some() {
+        return None;
+    }
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    let mut int_val: i128 = 0;
+    for ch in int_part.chars() {
+        let d = ch.to_digit(10)? as i128;
+        int_val = int_val * 10 + d;
+        if int_val > 1_000_000_000_000 {
+            return None;
+        }
+    }
+    // scale fractional part to 6 digits (nanometre resolution for mm)
+    let mut frac_val: i128 = 0;
+    let mut digits = 0;
+    for ch in frac_part.chars() {
+        if digits >= 6 {
+            break;
+        }
+        let d = ch.to_digit(10)? as i128;
+        frac_val = frac_val * 10 + d;
+        digits += 1;
+    }
+    while digits < 6 {
+        frac_val *= 10;
+        digits += 1;
+    }
+    let scaled = int_val * 1_000_000 + frac_val;
+    let nm = scaled * mult as i128 / 1_000_000;
+    if neg {
+        Some(-(nm as i64))
+    } else {
+        Some(nm as i64)
+    }
+}
+
+/// Parse a current literal into milliamps: "3000mA" -> 3000, "3A" -> 3000.
+pub fn parse_current_ma(s: &str) -> Option<i64> {
+    let t = s.trim().to_ascii_lowercase();
+    if let Some(v) = t.strip_suffix("ma") {
+        parse_decimal_scaled(v, 1).map(|x| x)
+    } else if let Some(v) = t.strip_suffix('a') {
+        parse_decimal_scaled(v, 1000)
+    } else {
+        parse_decimal_scaled(&t, 1)
+    }
+}
+
+/// Parse a voltage literal into millivolts: "3.3V" -> 3300, "20V" -> 20000.
+pub fn parse_voltage_mv(s: &str) -> Option<i64> {
+    let t = s.trim().to_ascii_lowercase();
+    if let Some(v) = t.strip_suffix("mv") {
+        parse_decimal_scaled(v, 1)
+    } else if let Some(v) = t.strip_suffix('v') {
+        parse_decimal_scaled(v, 1000)
+    } else {
+        parse_decimal_scaled(&t, 1000)
+    }
+}
+
+/// Parse a temperature rise literal: "10C" / "10" -> 10.
+pub fn parse_temp_c(s: &str) -> Option<i64> {
+    let t = s.trim().to_ascii_lowercase();
+    let v = t.strip_suffix("c").unwrap_or(t.as_str());
+    parse_decimal_scaled(v, 1)
+}
+
+/// Build a rounded-rectangle shape centred at `c` with full size w x h and
+/// corner radius r (clamped to half the smaller side).
+pub fn roundrect_shape(c: Point, w: i64, h: i64, r: i64) -> Shape {
+    let rr = r.max(0).min(w / 2).min(h / 2);
+    Shape::Rect { c, hw: (w / 2 - rr).max(0), hh: (h / 2 - rr).max(0), r: rr }
+}
+
+/// Build an oval (obround) shape centred at `c` with full size w x h.
+pub fn oval_shape(c: Point, w: i64, h: i64) -> Shape {
+    if w >= h {
+        let r = h / 2;
+        let half = (w / 2 - r).max(0);
+        Shape::Capsule { a: pt(c.x - half, c.y), b: pt(c.x + half, c.y), r }
+    } else {
+        let r = w / 2;
+        let half = (h / 2 - r).max(0);
+        Shape::Capsule { a: pt(c.x, c.y - half), b: pt(c.x, c.y + half), r }
+    }
+}
+
+/// Transform a shape from footprint-local coordinates to board coordinates.
+pub fn place_shape(local: &Shape, at: Point, rot: u16) -> Shape {
+    let r = shape_rotate(local, rot);
+    shape_translate(&r, at.x, at.y)
+}
+
+/// Transform a point from footprint-local coordinates to board coordinates.
+pub fn place_point(p: Point, at: Point, rot: u16) -> Point {
+    let r = rotate_point(p, rot);
+    pt(r.x + at.x, r.y + at.y)
+}
+
+/// AABB of a shape in board coordinates.
+pub fn shape_bounds(s: &Shape) -> Aabb {
+    shape_aabb(s)
+}
+

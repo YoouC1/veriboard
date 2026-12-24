@@ -1,0 +1,46 @@
+//! Compact agent-facing spec (`veriboard spec`) and SKILL.md, both < 1,200 tokens.
+
+pub fn spec_text() -> String {
+    let mut s = String::new();
+    s.push_str("VeriBoard v0.1 - verified PCB DSL. Exact integer nm grid; lengths mm/um/mil; # comments.\n");
+    s.push_str("FILE: `board NAME { ... }` or `block NAME { ... }` (blocks add `port NAME : TYPE at (x,y)`).\n");
+    s.push_str("HEADER: fab jlcpcb_2l|jlcpcb_4l|pcbway_2l|oshpark_2l; size W x H; layers 2|4; soldermask green|black|white|blue; title \"...\".\n");
+    s.push_str("NET: net NAME TYPE { REF.PIN, ... }  TYPE: power(20V, max_current=3000mA, delta_t=10C) | gnd | gpio | i2c | signal | diff_pair(90ohm)\n");
+    s.push_str("PLACE: place REF : FOOTPRINT [value=\"...\"] [lcsc=\"...\"] at (x,y) [rot 0|90|180|270] [layer top|bottom]\n");
+    s.push_str("ROUTE: route NET : REF.PIN -> REF.PIN [through [(x,y),...]] [width W] [layer L] | route NET width W layer L\n");
+    s.push_str("RAW: trace NET : (x1,y1) -> (x2,y2) [width W] [layer L]; via NET at (x,y) [drill D] [dia D]\n");
+    s.push_str("POUR: pour NET [layer L] [clearance C]; HOLE: hole at (x,y) drill D; TEXT: text \"...\" at (x,y) [font F] [layer top|bottom]\n");
+    s.push_str("MISC: import NAME from \"@blocks/NAME\"; param NAME = VALUE; nc REF.PIN,...; port NAME : TYPE at (x,y)\n");
+    s.push_str("FOOTPRINTS: r_0402 c_0402 r_0603 c_0603 r_0805 c_0805 r_1206 c_1206 led_0603 led_0805 fuse_1206 sot_23 sot_23_5 sot_223 soic_8 soic_16 usb_c_16p esp32_s3_wroom pin_header_1x2..1x10 pin_header_2x3 jst_sh_4p tact_switch_4p tvs_sod323 esd_sot23_6 pd_controller_sop8 ldo_sot223 ldo_sot23_5 l293d_soic16 testpoint\n");
+    s.push_str("BLOCKS: usb_c_pd_sink esp32_s3_core ldo_3v3_low_noise dual_h_bridge i2c_sensor_hub (ports: `veriboard blocks`)\n");
+    s.push_str("CLI: veriboard build|validate|render|export|variants|mcp|spec|blocks|inspect|prove|version FILE [--out DIR] [--json] [--fab P] [--theme T] [--width N --height N] [--side top|bottom] [--count N --seed S]\n");
+    s.push_str("JSON: {\"ok\":bool,\"result\":\"PROVED\"|\"FAILED\",\"violations\":N,\"diagnostics\":[{\"code\",\"theorem\",\"message\",\"layer\",\"net_a\",\"net_b\",\"at_um\":[x,y],\"actual_um\",\"required_um\",\"span\":{\"file\",\"line\",\"col\",\"len\"},\"fix_suggestion\"}],\"theorems\":[{\"id\",\"status\",\"obligations\",\"violations\"}],\"counts\":{...},\"metrics\":{...}}\n");
+    s.push_str("CODES: PARSE_* ERC_FLOATING_PIN ERC_SINGLE_PIN_NET ERC_VOLTAGE_RATING ERC_UNCONNECTED_PORT ERC_UNKNOWN_PIN DRC_CLEARANCE LVS_OPEN_NET LVS_SHORT ROUTE_FAILED IPC2221_AMPACITY DFM_EDGE_CLEARANCE DFM_ANNULAR_RING DFM_MIN_DRILL DFM_MIN_TRACE DFM_HOLE_SPACING DFM_SILK_OVER_PAD DFM_PLACEMENT_OVERLAP\n");
+    s.push_str("EXAMPLE:\n");
+    s.push_str("board blink {\n  fab jlcpcb_2l\n  size 20mm x 14mm\n  layers 2\n  place J1 : pin_header_1x2 at (4mm, 7mm) rot 0\n  place R1 : r_0603 value=\"1k\" at (10mm, 7mm) rot 0\n  place D1 : led_0603 at (16mm, 7mm) rot 0\n  net VIN power(5V, max_current=100mA) { J1.1, R1.1 }\n  net LED gpio { R1.2, D1.1 }\n  net GND gnd { J1.2, D1.2 }\n  pour GND layer B.Cu clearance 0.3mm\n}\n");
+    s
+}
+
+pub fn skill_md() -> String {
+    let mut s = String::new();
+    s.push_str("---\nname: veriboard\ndescription: Design, verify and manufacture PCBs with the VeriBoard DSL, CLI and MCP server.\n---\n\n");
+    s.push_str("# VeriBoard skill\n\n");
+    s.push_str("VeriBoard turns a short declarative `.vb` circuit into a formally checked, manufacturable PCB: 0 DRC / 0 ERC / 0 LVS / 0 DFM, Gerber RS-274X, Excellon drill, BOM/CPL, KiCad `.kicad_pcb`, SVG and PNG previews.\n\n");
+    s.push_str("## Loop\n");
+    s.push_str("1. `veriboard spec` - read the DSL (one screen).\n");
+    s.push_str("2. Write `board.vb`: header (`fab`, `size`, `layers`), `place` parts, `net NAME TYPE { REF.PIN, ... }`, optional `pour`, `route`, `trace`, `via`, `hole`, `text`.\n");
+    s.push_str("3. `veriboard validate board.vb --json` - fix every diagnostic until `\"result\":\"PROVED\"`. Each diagnostic has `code`, exact `at_um`, `actual_um`, `required_um`, `span` and `fix_suggestion`; apply the suggestion and re-run.\n");
+    s.push_str("4. `veriboard build board.vb --out dist/` - writes `board.cert.json`, Gerber layers, `PTH.drl`/`NPTH.drl`, `BOM.csv`, `CPL.csv`, `board.kicad_pcb`, `top.svg`/`top.png` (and bottom views).\n");
+    s.push_str("5. `veriboard variants board.vb --count 12 --json` - Pareto frontier over area, trace length, vias, ampacity and clearance margins.\n\n");
+    s.push_str("## Rules of thumb\n");
+    s.push_str("- Power nets: `power(20V, max_current=3000mA)`; the router widens traces to the IPC-2221 lower bound. For fine-pitch pads (USB-C, QFP) add `pour NET layer F.Cu clearance 0.3mm` so the pour carries the current.\n");
+    s.push_str("- Ground: `net GND gnd { ... }` + `pour GND layer B.Cu clearance 0.3mm`; SMD ground pads get vias automatically.\n");
+    s.push_str("- Keep courtyards apart; place parts on the 0.25 mm grid; keep copper >= 0.3 mm from the board edge.\n");
+    s.push_str("- Reuse blocks: `import usb_c_pd_sink from \"@blocks/usb_c_pd_sink\"` then `place U1 : usb_c_pd_sink at (x,y)` and connect `U1.VBUS`, `U1.GND`, `U1.PG` in nets. Built-in blocks: usb_c_pd_sink, esp32_s3_core, ldo_3v3_low_noise, dual_h_bridge, i2c_sensor_hub.\n");
+    s.push_str("- Unused pins: mark `nc U1.IO4` or use optional pins; required pins must be connected.\n\n");
+    s.push_str("## MCP (`veriboard mcp`, JSON-RPC 2.0 stdio)\n");
+    s.push_str("Tools: `validate_board {source|path, fab?}`, `compile_board {source|path, out_dir, formats?}`, `render_preview {source|path, out, theme?, width?, height?, side?}`, `explore_variants {source|path, count?, seed?}`, `inspect_block {name}`, `list_fab_profiles {}`.\n\n");
+    s.push_str("## Diagnostic codes\n");
+    s.push_str("`PARSE_*`, `ERC_FLOATING_PIN`, `ERC_SINGLE_PIN_NET`, `ERC_VOLTAGE_RATING`, `ERC_UNCONNECTED_PORT`, `DRC_CLEARANCE`, `LVS_OPEN_NET`, `LVS_SHORT`, `ROUTE_FAILED`, `IPC2221_AMPACITY`, `DFM_EDGE_CLEARANCE`, `DFM_ANNULAR_RING`, `DFM_MIN_DRILL`, `DFM_MIN_TRACE`, `DFM_HOLE_SPACING`, `DFM_SILK_OVER_PAD`, `DFM_PLACEMENT_OVERLAP`.\n");
+    s
+}

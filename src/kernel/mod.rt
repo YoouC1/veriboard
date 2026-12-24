@@ -1,0 +1,19 @@
+//! VeriBoard formal kernel (Track B: Rattle + AnTT).
+//!
+//! Every module in `kernel/` is pure, deterministic and panic-free: no I/O,
+//! no floating point, no `unsafe`, no `unwrap`/`expect`/`panic!`, and every
+//! arithmetic step is checked or bounded by a contract.  Functions whose name
+//! ends in `_proved` are the verification targets for the Linux Rattle
+//! compiler; their `requires` / `ensures` / `invariant` clauses are AnTT
+//! propositions.  On the local rustc track (Track A) `compat.py` strips the
+//! clauses and `kernel::selfcheck` exercises the same properties with
+//! deterministic exhaustive + pseudo-random checks (`veriboard prove`).
+
+pub mod grid;
+pub mod sort;
+pub mod geom;
+pub mod sweep;
+pub mod dsu;
+pub mod ipc2221;
+pub mod dfm;
+pub mod selfcheck;

@@ -1,0 +1,143 @@
+//! Exact Integer Micrometer/Nanometer Grid (IMG): 1 nm resolution, i64 storage,
+//! i128 intermediates.  No floating point ever touches a coordinate.
+
+pub const NM_PER_UM: i64 = 1_000;
+pub const NM_PER_MM: i64 = 1_000_000;
+/// Coordinates are bounded to +-0.5 m so that every cross product and squared
+/// distance fits in i128 with a wide margin (max cross ~ 2e18, squared ~ 4e36).
+pub const MAX_COORD_NM: i64 = 500_000_000;
+pub const MAX_COORD_SQ: i128 = 250_000_000_000_000_000; // (5e8)^2
+
+#[inline]
+pub fn coord_ok(x: i64) -> bool {
+    x >= -MAX_COORD_NM && x <= MAX_COORD_NM
+}
+
+#[inline]
+pub fn checked_add(a: i64, b: i64) -> Option<i64> {
+    a.checked_add(b)
+}
+
+#[inline]
+pub fn checked_sub(a: i64, b: i64) -> Option<i64> {
+    a.checked_sub(b)
+}
+
+#[inline]
+pub fn checked_mul(a: i64, b: i64) -> Option<i64> {
+    a.checked_mul(b)
+}
+
+#[inline]
+pub fn abs_i64(x: i64) -> i64 {
+    if x < 0 {
+        x.saturating_neg()
+    } else {
+        x
+    }
+}
+
+/// Floor of the integer square root of a u128.
+pub fn isqrt_u128(n: u128) -> u128
+    requires { n <= (1u128 << 120) }
+    ensures { result * result <= n }
+    ensures { (result + 1) * (result + 1) > n }
+{
+    if n < 2 {
+        return n;
+    }
+    let bits = 128 - n.leading_zeros();
+    let mut x: u128 = 1u128 << ((bits + 1) / 2);
+    let mut guard: u32 = 0;
+    while guard < 160
+        invariant { x > 0 }
+    {
+        let y = (x + n / x) / 2;
+        if y >= x {
+            return x;
+        }
+        x = y;
+        guard += 1;
+    }
+    x
+}
+
+/// Floor of sqrt of a non-negative i128, saturated to i64.
+pub fn isqrt_i128(n: i128) -> i64
+    requires { n >= 0 }
+    ensures { result >= 0 }
+{
+    if n <= 0 {
+        return 0;
+    }
+    let r = isqrt_u128(n as u128);
+    if r > i64::MAX as u128 {
+        i64::MAX
+    } else {
+        r as i64
+    }
+}
+
+/// Exact conversion micrometres -> nanometres (checked).
+pub fn um_to_nm(um: i64) -> Option<i64>
+    requires { coord_ok(um) }
+    ensures { match result { Some(v) => v == um * 1000, None => true } }
+{
+    um.checked_mul(NM_PER_UM)
+}
+
+/// Exact conversion millimetres -> nanometres (checked).
+pub fn mm_to_nm(mm: i64) -> Option<i64>
+    requires { coord_ok(mm) }
+    ensures { match result { Some(v) => v == mm * 1_000_000, None => true } }
+{
+    mm.checked_mul(NM_PER_MM)
+}
+
+/// Round a nanometre value to the nearest multiple of `step` (step > 0).
+pub fn snap_nm(v: i64, step: i64) -> i64
+    requires { step > 0 && coord_ok(v) }
+    ensures { result >= v - step / 2 && result <= v + step / 2 + 1 }
+{
+    if step <= 0 {
+        return v;
+    }
+    let half = step / 2;
+    let q = if v >= 0 {
+        (v + half) / step
+    } else {
+        (v - half) / step
+    };
+    q.saturating_mul(step)
+}
+
+/// Ceiling division for positive divisor.
+pub fn div_ceil_i64(a: i64, b: i64) -> i64
+    requires { b > 0 }
+    ensures { result * b >= a && (result - 1) * b < a }
+{
+    if b <= 0 {
+        return a;
+    }
+    if a >= 0 {
+        (a + b - 1) / b
+    } else {
+        a / b
+    }
+}
+
+/// Verification target: integer square root bounds.
+pub fn isqrt_u128_proved(n: u128) -> u128
+    requires { n <= (1u128 << 120) }
+    ensures { result * result <= n && (result + 1) * (result + 1) > n }
+{
+    isqrt_u128(n)
+}
+
+/// Verification target: exact micrometre -> nanometre conversion.
+pub fn um_to_nm_proved(um: i64) -> i64
+    requires { coord_ok(um) && um >= -500_000 && um <= 500_000 }
+    ensures { result == um * 1000 }
+{
+    um.saturating_mul(NM_PER_UM)
+}

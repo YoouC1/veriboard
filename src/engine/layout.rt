@@ -1,0 +1,450 @@
+//! Layout: SNG -> physical board (pads, footprints, silk, raw copper).
+
+use crate::kernel::geom::{pt, rotate_point, shape_aabb, Aabb, Point, Shape};
+use crate::model::*;
+use crate::render::font;
+use std::collections::HashMap;
+
+use super::footprints::{footprint, PadDef, PadShape};
+use super::lower::lower_ast;
+
+fn pad_shape_local(pd: &PadDef) -> Shape {
+    let c = pt(pd.x, pd.y);
+    match pd.shape {
+        PadShape::Rect => Shape::Rect { c, hw: pd.w / 2, hh: pd.h / 2, r: 0 },
+        PadShape::RoundRect => roundrect_shape(c, pd.w, pd.h, pd.r),
+        PadShape::Circle => Shape::Circle { c, r: pd.w / 2 },
+        PadShape::Oval => oval_shape(c, pd.w, pd.h),
+    }
+}
+
+fn bounds_of_rect(x0: i64, y0: i64, x1: i64, y1: i64, at: Point, rot: u16) -> (Point, Point) {
+    let pts = [pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)];
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    for p in &pts {
+        let q = place_point(*p, at, rot);
+        if q.x < min_x {
+            min_x = q.x;
+        }
+        if q.x > max_x {
+            max_x = q.x;
+        }
+        if q.y < min_y {
+            min_y = q.y;
+        }
+        if q.y > max_y {
+            max_y = q.y;
+        }
+    }
+    (pt(min_x, min_y), pt(max_x, max_y))
+}
+
+pub fn build_board(sng: &Sng, fab: &FabProfile) -> Board {
+    let mut comps: Vec<Component> = Vec::new();
+    let mut pads: Vec<Pad> = Vec::new();
+    let mut silk: Vec<SilkStroke> = Vec::new();
+    let copper_mask = Layer::copper_mask(sng.layer_count);
+
+    for sc in &sng.comps {
+        let comp_idx = comps.len();
+        let side_layer = sc.side.layer();
+        let mut pin_map: Vec<PinInst> = Vec::new();
+        let body_min;
+        let body_max;
+        let cy_min;
+        let cy_max;
+        let is_port_comp = sc.refdes == "PORT" || sc.is_block_instance || !sc.port_positions.is_empty();
+
+        if is_port_comp {
+            // block instance or standalone block PORT: virtual port pads
+            for (pname, ppos) in &sc.port_positions {
+                let shape = Shape::Circle { c: *ppos, r: 500_000 };
+                let pad_idx = pads.len();
+                pads.push(Pad {
+                    comp: comp_idx,
+                    pin: pname.clone(),
+                    net: None,
+                    layer_mask: side_layer.bit(),
+                    shape,
+                    drill: 0,
+                    is_tht: false,
+                    mask_open: true,
+                    paste: false,
+                    mech: false,
+                    vmax_mv: 0,
+                    required: true,
+                    span: sc.span.clone(),
+                });
+                add_pin_pad(&mut pin_map, pname, pad_idx);
+            }
+            body_min = sc.at;
+            body_max = sc.at;
+            cy_min = sc.at;
+            cy_max = sc.at;
+        } else if let Some(fd) = footprint(&sc.footprint) {
+            for pd in &fd.pads {
+                let local = pad_shape_local(pd);
+                let shape = place_shape(&local, sc.at, sc.rot);
+                let layer_mask = if pd.tht { copper_mask } else { side_layer.bit() };
+                let pad_idx = pads.len();
+                pads.push(Pad {
+                    comp: comp_idx,
+                    pin: if pd.mech { String::new() } else { pd.pin.clone() },
+                    net: None,
+                    layer_mask,
+                    shape,
+                    drill: pd.drill,
+                    is_tht: pd.tht,
+                    mask_open: pd.mask,
+                    paste: pd.paste,
+                    mech: pd.mech,
+                    vmax_mv: pd.vmax_mv,
+                    required: pd.required,
+                    span: sc.span.clone(),
+                });
+                if !pd.mech && !pd.pin.is_empty() {
+                    add_pin_pad(&mut pin_map, &pd.pin, pad_idx);
+                }
+            }
+            let (bmin, bmax) = bounds_of_rect(fd.body.0, fd.body.1, fd.body.2, fd.body.3, sc.at, sc.rot);
+            body_min = bmin;
+            body_max = bmax;
+            let (cmin, cmax) = bounds_of_rect(fd.courtyard.0, fd.courtyard.1, fd.courtyard.2, fd.courtyard.3, sc.at, sc.rot);
+            cy_min = cmin;
+            cy_max = cmax;
+            for &(x1, y1, x2, y2) in &fd.silk {
+                let a = place_point(pt(x1, y1), sc.at, sc.rot);
+                let b = place_point(pt(x2, y2), sc.at, sc.rot);
+                silk.push(SilkStroke { side: sc.side, a, b, width: fab.silk_min_width_nm, kind: SilkKind::Outline });
+            }
+        } else {
+            // unknown footprint: leave an empty component so references stay stable
+            body_min = sc.at;
+            body_max = sc.at;
+            cy_min = sc.at;
+            cy_max = sc.at;
+        }
+
+        let mut pins: Vec<PinInst> = Vec::new();
+        for p in pin_map {
+            pins.push(p);
+        }
+        comps.push(Component {
+            refdes: sc.refdes.clone(),
+            footprint: sc.footprint.clone(),
+            value: sc.value.clone(),
+            lcsc: sc.lcsc.clone(),
+            at: sc.at,
+            rot: sc.rot,
+            side: sc.side,
+            block: if sc.is_block_instance { Some(sc.block_name.clone()) } else { None },
+            pins,
+            body_min,
+            body_max,
+            courtyard_min: cy_min,
+            courtyard_max: cy_max,
+            span: sc.span.clone(),
+            is_port: sc.refdes == "PORT" || sc.is_block_instance,
+        });
+    }
+
+    // nets
+    let mut nets: Vec<Net> = Vec::new();
+    let mut net_index: HashMap<String, usize> = HashMap::new();
+    let mut comp_index: HashMap<String, usize> = HashMap::new();
+    for (i, c) in comps.iter().enumerate() {
+        comp_index.insert(c.refdes.clone(), i);
+    }
+    for sn in &sng.nets {
+        let ni = nets.len();
+        net_index.insert(sn.name.clone(), ni);
+        let mut net_pins: Vec<(usize, String)> = Vec::new();
+        for pr in &sn.pins {
+            if let Some(&ci) = comp_index.get(&pr.comp) {
+                if let Some(c) = comps.get(ci) {
+                    let mut found = false;
+                    for pin in &c.pins {
+                        if pin.name == pr.pin {
+                            found = true;
+                            for &pi in &pin.pads {
+                                if let Some(p) = pads.get_mut(pi) {
+                                    p.net = Some(ni);
+                                }
+                            }
+                        }
+                    }
+                    if found && !net_pins.iter().any(|x| x.0 == ci && x.1 == pr.pin) {
+                        net_pins.push((ci, pr.pin.clone()));
+                    }
+                }
+            }
+        }
+        nets.push(Net {
+            name: sn.name.clone(),
+            kind: sn.kind.clone(),
+            pins: net_pins,
+            pour_layer: sn.pour_layer,
+            pour_clearance_nm: sn.pour_clearance_nm,
+            route_width_nm: sn.route_width_nm,
+            route_layer: sn.route_layer,
+            span: sn.span.clone(),
+        });
+    }
+
+    // raw traces / vias / holes / texts
+    let mut traces: Vec<Trace> = Vec::new();
+    for st in &sng.traces {
+        if let Some(&ni) = net_index.get(&st.net) {
+            let layer = st.layer.unwrap_or(Layer::FCu);
+            let width = st.width_nm.unwrap_or_else(|| {
+                let n = &nets[ni];
+                if let Some(w) = n.route_width_nm {
+                    w
+                } else if n.kind.is_power() {
+                    fab.default_power_trace_nm
+                } else {
+                    fab.default_trace_nm
+                }
+            });
+            traces.push(Trace { net: ni, layer, a: st.a, b: st.b, width, span: st.span.clone(), explicit: true });
+        }
+    }
+    let mut vias: Vec<Via> = Vec::new();
+    for sv in &sng.vias {
+        if let Some(&ni) = net_index.get(&sv.net) {
+            if vias.iter().any(|v: &Via| v.net == ni && v.at.x == sv.at.x && v.at.y == sv.at.y) {
+                continue;
+            }
+            vias.push(Via {
+                net: ni,
+                at: sv.at,
+                drill: sv.drill_nm.unwrap_or(fab.via_drill_nm),
+                dia: sv.dia_nm.unwrap_or(fab.via_dia_nm),
+                span: sv.span.clone(),
+            });
+        }
+    }
+    let mut holes: Vec<Hole> = Vec::new();
+    for sh in &sng.holes {
+        holes.push(Hole { at: sh.at, drill: sh.drill_nm, span: sh.span.clone() });
+    }
+    for stx in &sng.texts {
+        let strokes = font::text_strokes(&stx.text, stx.at, stx.font_nm, true);
+        for (a, b) in strokes {
+            silk.push(SilkStroke { side: stx.side, a, b, width: fab.silk_min_width_nm, kind: SilkKind::Text });
+        }
+    }
+
+    let mut board = Board {
+        name: sng.name.clone(),
+        title: sng.title.clone(),
+        kind: sng.kind,
+        fab: fab.clone(),
+        width: sng.width_nm,
+        height: sng.height_nm,
+        layer_count: sng.layer_count,
+        soldermask: sng.soldermask.clone(),
+        sng: sng.clone(),
+        comps,
+        nets,
+        pads,
+        traces,
+        vias,
+        pours: Vec::new(),
+        silk,
+        holes,
+        copper: Vec::new(),
+        route_failures: Vec::new(),
+        metrics: Metrics::default(),
+    };
+    place_refdes_texts(&mut board);
+    rebuild_copper(&mut board);
+    board
+}
+
+fn add_pin_pad(pin_map: &mut Vec<PinInst>, name: &str, pad_idx: usize) {
+    for p in pin_map.iter_mut() {
+        if p.name == name {
+            p.pads.push(pad_idx);
+            return;
+        }
+    }
+    pin_map.push(PinInst { name: name.to_string(), pads: vec![pad_idx] });
+}
+
+/// Rebuild the unified copper primitive list used by DRC/LVS/DFM.
+pub fn rebuild_copper(board: &mut Board) {
+    let mut copper: Vec<Copper> = Vec::new();
+    let copper_mask = Layer::copper_mask(board.layer_count);
+    for (i, p) in board.pads.iter().enumerate() {
+        copper.push(Copper {
+            kind: CopperKind::Pad(i),
+            net: p.net,
+            layer_mask: p.layer_mask,
+            shape: p.shape.clone(),
+            aabb: shape_aabb(&p.shape),
+            span: p.span.clone(),
+        });
+    }
+    for (i, t) in board.traces.iter().enumerate() {
+        let shape = Shape::Capsule { a: t.a, b: t.b, r: t.width / 2 };
+        let aabb = shape_aabb(&shape);
+        copper.push(Copper {
+            kind: CopperKind::Trace(i),
+            net: Some(t.net),
+            layer_mask: t.layer.bit(),
+            shape,
+            aabb,
+            span: t.span.clone(),
+        });
+    }
+    for (i, v) in board.vias.iter().enumerate() {
+        let shape = Shape::Circle { c: v.at, r: v.dia / 2 };
+        let aabb = shape_aabb(&shape);
+        copper.push(Copper {
+            kind: CopperKind::Via(i),
+            net: Some(v.net),
+            layer_mask: copper_mask,
+            shape,
+            aabb,
+            span: v.span.clone(),
+        });
+    }
+    for (i, p) in board.pours.iter().enumerate() {
+        let c = pt((p.min.x + p.max.x) / 2, (p.min.y + p.max.y) / 2);
+        let shape = Shape::Rect { c, hw: (p.max.x - p.min.x) / 2, hh: (p.max.y - p.min.y) / 2, r: 0 };
+        let aabb = shape_aabb(&shape);
+        copper.push(Copper {
+            kind: CopperKind::Pour(i),
+            net: Some(p.net),
+            layer_mask: p.layer.bit(),
+            shape,
+            aabb,
+            span: None,
+        });
+    }
+    board.copper = copper;
+}
+
+fn stroke_hits_pad(stroke: &Shape, pads: &[Pad], side: Side, mask_expansion: i64) -> bool {
+    for p in pads {
+        let relevant = if p.is_tht {
+            true
+        } else {
+            (side == Side::Top && (p.layer_mask & Layer::FCu.bit()) != 0)
+                || (side == Side::Bottom && (p.layer_mask & Layer::BCu.bit()) != 0)
+        };
+        if !relevant || !p.mask_open {
+            continue;
+        }
+        if crate::kernel::geom::shape_intersects(stroke, &p.shape) {
+            return true;
+        }
+        if crate::kernel::geom::shape_clearance_ok(stroke, &p.shape, mask_expansion) == false {
+            // touching the mask opening counts as a hit
+            let r = crate::kernel::geom::shape_radius(stroke) as i128
+                + crate::kernel::geom::shape_radius(&p.shape) as i128
+                + mask_expansion as i128;
+            if crate::kernel::geom::core_dist_sq(stroke, &p.shape) <= r * r {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strokes_fit_board(strokes: &[(Point, Point)], w: i64, h: i64, margin: i64, stroke_r: i64) -> bool {
+    for (a, b) in strokes {
+        let min_x = a.x.min(b.x) - stroke_r;
+        let max_x = a.x.max(b.x) + stroke_r;
+        let min_y = a.y.min(b.y) - stroke_r;
+        let max_y = a.y.max(b.y) + stroke_r;
+        if min_x < margin || min_y < margin || max_x > w - margin || max_y > h - margin {
+            return false;
+        }
+    }
+    true
+}
+
+/// Place reference designators next to each component, skipping any position
+/// that would overlap a pad mask opening or leave the board.  Omitting silk is
+/// always preferable to silk over a pad (DFM).
+fn place_refdes_texts(board: &mut Board) {
+    let mut extra: Vec<SilkStroke> = Vec::new();
+    let stroke_w = board.fab.silk_min_width_nm;
+    let stroke_r = stroke_w / 2;
+    let mask_e = board.fab.mask_expansion_nm;
+    let edge = board.fab.silk_edge_clearance_nm;
+    let w = board.width;
+    let h = board.height;
+    let n_comps = board.comps.len();
+    for ci in 0..n_comps {
+        let (refdes, side, body_min, body_max, cy_min, cy_max) = {
+            let c = &board.comps[ci];
+            if c.is_port || c.footprint.starts_with("block:") || c.footprint == "block_ports" || c.footprint == "testpoint" {
+                continue;
+            }
+            (c.refdes.clone(), c.side, c.body_min, c.body_max, c.courtyard_min, c.courtyard_max)
+        };
+        let font_nm = 700_000i64;
+        let tw = font::text_width_nm(&refdes, font_nm);
+        let cx = (cy_min.x + cy_max.x) / 2;
+        let cy = (cy_min.y + cy_max.y) / 2;
+        // candidate top-left positions (text height is font_nm)
+        let cands = [
+            pt(cx - tw / 2, cy_min.y - font_nm - 150_000),
+            pt(cx - tw / 2, cy_max.y + 150_000),
+            pt(cy_min.x - tw - 150_000, cy - font_nm / 2),
+            pt(cy_max.x + 150_000, cy - font_nm / 2),
+            pt(cx - tw / 2, cy_min.y - font_nm - 300_000),
+            pt(cx - tw / 2, cy_max.y + 300_000),
+        ];
+        let mut placed = false;
+        for cand in &cands {
+            let strokes = font::text_strokes(&refdes, *cand, font_nm, false);
+            if !strokes_fit_board(&strokes, w, h, edge, stroke_r) {
+                continue;
+            }
+            let mut ok = true;
+            for (a, b) in &strokes {
+                let s = Shape::Capsule { a: *a, b: *b, r: stroke_r };
+                if stroke_hits_pad(&s, &board.pads, side, mask_e) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            for (a, b) in strokes {
+                extra.push(SilkStroke { side, a, b, width: stroke_w, kind: SilkKind::Text });
+            }
+            placed = true;
+            break;
+        }
+        let _ = placed;
+        let _ = (body_min, body_max);
+    }
+    board.silk.append(&mut extra);
+}
+
+/// Helper used by the block inspector: lower a block source to an SNG.
+pub fn lower_block_source(src: &str, file: &str, blocks_dir: &str) -> Result<Sng, Vec<Diag>> {
+    match crate::dsl::parser::parse_file(file, src) {
+        Ok(ast) => lower_ast(&ast, blocks_dir, &[]),
+        Err(d) => Err(vec![d]),
+    }
+}
+
+/// Rotate a rectangle's corners and return the AABB (used by tests/tools).
+pub fn rotated_bounds(x0: i64, y0: i64, x1: i64, y1: i64, at: Point, rot: u16) -> Aabb {
+    let (a, b) = bounds_of_rect(x0, y0, x1, y1, at, rot);
+    Aabb { min_x: a.x, min_y: a.y, max_x: b.x, max_y: b.y }
+}
+
+pub fn _unused_rotate(p: Point, rot: u16) -> Point {
+    rotate_point(p, rot)
+}

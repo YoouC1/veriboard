@@ -1,0 +1,598 @@
+//! Lowering: AST + imported blocks -> flat Semantic Netlist Graph (SNG).
+//!
+//! Blocks are hierarchical subcircuits with typed ports.  Instantiating a
+//! block flattens its components (prefixed `REF.`), transforms its placement
+//! by the instance position/rotation, and merges the block's port nets with
+//! the parent nets that reference `REF.PORT` via a union-find over nets.
+
+use crate::dsl::ast::*;
+use crate::dsl::parser::parse_file;
+use crate::kernel::dsu::Dsu;
+use crate::kernel::geom::{pt, Point};
+use crate::model::*;
+use std::collections::HashMap;
+
+use super::blocks_builtin::{builtin_block, builtin_block_names};
+use super::fab::fab_profile;
+use super::footprints::footprint;
+
+struct Ctx {
+    blocks_dir: String,
+    stack: Vec<String>,
+    diags: Vec<Diag>,
+}
+
+fn read_block_ast(ctx: &mut Ctx, name: &str, span: Option<Span>) -> Option<FileAst> {
+    if ctx.stack.iter().any(|s| s == name) {
+        let mut d = Diag::new("ERC_BLOCK_CYCLE", "PARSE", &format!("block '{}' is imported recursively", name));
+        d.span = span;
+        d.fix = Some("remove the recursive import".to_string());
+        ctx.diags.push(d);
+        return None;
+    }
+    let path = format!("{}/{}.vb", ctx.blocks_dir.trim_end_matches('/'), name);
+    let (file_label, src) = match std::fs::read_to_string(&path) {
+        Ok(s) => (path.clone(), s),
+        Err(_) => match builtin_block(name) {
+            Some(s) => (format!("@blocks/{}", name), s.to_string()),
+            None => {
+                let mut d = Diag::new("ERC_UNKNOWN_BLOCK", "PARSE", &format!("block '{}' not found in {} or built-in catalog", name, ctx.blocks_dir));
+                d.span = span;
+                d.fix = Some(format!("add blocks/{}.vb or import a built-in block ({})", name, builtin_block_names().join(", ")));
+                ctx.diags.push(d);
+                return None;
+            }
+        },
+    };
+    match parse_file(&file_label, &src) {
+        Ok(a) => Some(a),
+        Err(d) => {
+            ctx.diags.push(d);
+            None
+        }
+    }
+}
+
+fn block_exists(ctx: &mut Ctx, name: &str) -> bool {
+    let path = format!("{}/{}.vb", ctx.blocks_dir.trim_end_matches('/'), name);
+    std::path::Path::new(&path).is_file() || builtin_block(name).is_some()
+}
+
+fn transform_pinref(prefix: &str, comp: Option<&str>, pin: &str) -> (String, String) {
+    match comp {
+        Some(c) => (format!("{}.{}", prefix, c), pin.to_string()),
+        None => (prefix.to_string(), pin.to_string()),
+    }
+}
+
+fn lower_inner(ast: &FileAst, ctx: &mut Ctx, overrides: &[(String, i64)]) -> Sng {
+    let mut comps: Vec<SngComp> = Vec::new();
+    let mut nets: Vec<SngNet> = Vec::new();
+    let mut routes: Vec<SngRoute> = Vec::new();
+    let mut traces: Vec<SngTrace> = Vec::new();
+    let mut vias: Vec<SngVia> = Vec::new();
+    let mut holes: Vec<SngHole> = Vec::new();
+    let mut texts: Vec<SngText> = Vec::new();
+    let mut ncs: Vec<SngPinRef> = Vec::new();
+    let mut ports: Vec<SngPort> = Vec::new();
+
+    // ports
+    for p in &ast.ports {
+        ports.push(SngPort { name: p.name.clone(), kind: p.kind.clone(), at: p.at, span: Some(p.span.clone()) });
+    }
+    if ast.kind == FileKind::Block {
+        let mut pins: Vec<String> = Vec::new();
+        let mut ppos: Vec<(String, Point)> = Vec::new();
+        for p in &ast.ports {
+            if !pins.iter().any(|x| x == &p.name) {
+                pins.push(p.name.clone());
+                ppos.push((p.name.clone(), p.at));
+            }
+        }
+        comps.push(SngComp {
+            refdes: "PORT".to_string(),
+            footprint: "block_ports".to_string(),
+            value: ast.name.clone(),
+            lcsc: String::new(),
+            at: pt(0, 0),
+            rot: 0,
+            side: Side::Top,
+            pins,
+            span: None,
+            is_block_instance: false,
+            block_name: String::new(),
+            port_positions: ppos,
+        });
+    }
+
+    // places
+    for pl in &ast.places {
+        if let Some(fd) = footprint(&pl.footprint) {
+            let mut pins: Vec<String> = Vec::new();
+            for pd in &fd.pads {
+                if pd.mech || pd.pin.is_empty() {
+                    continue;
+                }
+                if !pins.iter().any(|x| x == &pd.pin) {
+                    pins.push(pd.pin.clone());
+                }
+            }
+            let at = pl.at.unwrap_or(pt(0, 0));
+            comps.push(SngComp {
+                refdes: pl.refdes.clone(),
+                footprint: pl.footprint.clone(),
+                value: pl.value.clone().unwrap_or_else(|| fd.value.clone()),
+                lcsc: pl.lcsc.clone().unwrap_or_else(|| fd.lcsc.clone()),
+                at,
+                rot: pl.rot,
+                side: pl.side,
+                pins,
+                span: Some(pl.span.clone()),
+                is_block_instance: false,
+                block_name: String::new(),
+                port_positions: Vec::new(),
+            });
+        } else if block_exists(ctx, &pl.footprint) {
+            let bname = pl.footprint.clone();
+            let bast = match read_block_ast(ctx, &bname, Some(pl.span.clone())) {
+                Some(a) => a,
+                None => continue,
+            };
+            ctx.stack.push(bname.clone());
+            let sub = lower_inner(&bast, ctx, &[]);
+            ctx.stack.pop();
+            let at = pl.at.unwrap_or(pt(0, 0));
+            let rot = pl.rot;
+            let mut port_pins: Vec<String> = Vec::new();
+            let mut ppos: Vec<(String, Point)> = Vec::new();
+            for p in &sub.ports {
+                if !port_pins.iter().any(|x| x == &p.name) {
+                    port_pins.push(p.name.clone());
+                    ppos.push((p.name.clone(), place_point(p.at, at, rot)));
+                }
+            }
+            comps.push(SngComp {
+                refdes: pl.refdes.clone(),
+                footprint: format!("block:{}", bname),
+                value: pl.value.clone().unwrap_or_else(|| bname.clone()),
+                lcsc: String::new(),
+                at,
+                rot,
+                side: pl.side,
+                pins: port_pins,
+                span: Some(pl.span.clone()),
+                is_block_instance: true,
+                block_name: bname.clone(),
+                port_positions: ppos,
+            });
+            // flatten sub components (skip synthetic PORT)
+            for sc in &sub.comps {
+                if sc.refdes == "PORT" {
+                    continue;
+                }
+                let mut sp: Vec<(String, Point)> = Vec::new();
+                for (pn, pp) in &sc.port_positions {
+                    sp.push((pn.clone(), place_point(*pp, at, rot)));
+                }
+                comps.push(SngComp {
+                    refdes: format!("{}.{}", pl.refdes, sc.refdes),
+                    footprint: sc.footprint.clone(),
+                    value: sc.value.clone(),
+                    lcsc: sc.lcsc.clone(),
+                    at: place_point(sc.at, at, rot),
+                    rot: (sc.rot + rot) % 360,
+                    side: sc.side,
+                    pins: sc.pins.clone(),
+                    span: sc.span.clone(),
+                    is_block_instance: sc.is_block_instance,
+                    block_name: sc.block_name.clone(),
+                    port_positions: sp,
+                });
+            }
+            // flatten sub nets
+            for sn in &sub.nets {
+                let mut pins: Vec<SngPinRef> = Vec::new();
+                for pr in &sn.pins {
+                    let (c, p) = if pr.comp == "PORT" {
+                        (pl.refdes.clone(), pr.pin.clone())
+                    } else {
+                        (format!("{}.{}", pl.refdes, pr.comp), pr.pin.clone())
+                    };
+                    pins.push(SngPinRef { comp: c, pin: p, span: pr.span.clone() });
+                }
+                nets.push(SngNet {
+                    name: format!("{}/{}", pl.refdes, sn.name),
+                    kind: sn.kind.clone(),
+                    pins,
+                    pour_layer: sn.pour_layer,
+                    pour_clearance_nm: sn.pour_clearance_nm,
+                    route_width_nm: sn.route_width_nm,
+                    route_layer: sn.route_layer,
+                    span: sn.span.clone(),
+                });
+            }
+            for sr in &sub.routes {
+                let from = sr.from.as_ref().map(|(c, p)| transform_pinref(&pl.refdes, Some(c.as_str()), p));
+                let to = sr.to.as_ref().map(|(c, p)| transform_pinref(&pl.refdes, Some(c.as_str()), p));
+                routes.push(SngRoute {
+                    net: format!("{}/{}", pl.refdes, sr.net),
+                    from,
+                    to,
+                    through: sr.through.iter().map(|p| place_point(*p, at, rot)).collect(),
+                    width_nm: sr.width_nm,
+                    layer: sr.layer,
+                    span: sr.span.clone(),
+                });
+            }
+            for st in &sub.traces {
+                traces.push(SngTrace {
+                    net: format!("{}/{}", pl.refdes, st.net),
+                    a: place_point(st.a, at, rot),
+                    b: place_point(st.b, at, rot),
+                    width_nm: st.width_nm,
+                    layer: st.layer,
+                    span: st.span.clone(),
+                });
+            }
+            for sv in &sub.vias {
+                vias.push(SngVia {
+                    net: format!("{}/{}", pl.refdes, sv.net),
+                    at: place_point(sv.at, at, rot),
+                    drill_nm: sv.drill_nm,
+                    dia_nm: sv.dia_nm,
+                    span: sv.span.clone(),
+                });
+            }
+            for sh in &sub.holes {
+                holes.push(SngHole { at: place_point(sh.at, at, rot), drill_nm: sh.drill_nm, span: sh.span.clone() });
+            }
+            for stx in &sub.texts {
+                texts.push(SngText {
+                    text: stx.text.clone(),
+                    at: place_point(stx.at, at, rot),
+                    font_nm: stx.font_nm,
+                    side: stx.side,
+                    span: stx.span.clone(),
+                });
+            }
+            for nc in &sub.ncs {
+                let (c, p) = if nc.comp == "PORT" {
+                    (pl.refdes.clone(), nc.pin.clone())
+                } else {
+                    (format!("{}.{}", pl.refdes, nc.comp), nc.pin.clone())
+                };
+                ncs.push(SngPinRef { comp: c, pin: p, span: nc.span.clone() });
+            }
+        } else {
+            let mut d = Diag::new("ERC_UNKNOWN_FOOTPRINT", "PARSE", &format!("unknown footprint or block '{}'", pl.footprint));
+            d.span = Some(pl.span.clone());
+            d.fix = Some("use a built-in footprint (see `veriboard spec`) or import a block".to_string());
+            ctx.diags.push(d);
+        }
+    }
+
+    // nets
+    for n in &ast.nets {
+        let mut pins: Vec<SngPinRef> = Vec::new();
+        for pr in &n.pins {
+            match &pr.comp {
+                Some(c) => pins.push(SngPinRef { comp: c.clone(), pin: pr.pin.clone(), span: Some(pr.span.clone()) }),
+                None => {
+                    if ast.kind == FileKind::Block {
+                        pins.push(SngPinRef { comp: "PORT".to_string(), pin: pr.pin.clone(), span: Some(pr.span.clone()) });
+                    } else {
+                        let mut d = Diag::new("ERC_UNKNOWN_PIN", "T2_LVS_ERC", &format!("bare pin reference '{}' is only valid inside a block", pr.pin));
+                        d.span = Some(pr.span.clone());
+                        d.fix = Some("use REF.PIN (for example U1.1) or declare a block port".to_string());
+                        ctx.diags.push(d);
+                    }
+                }
+            }
+        }
+        nets.push(SngNet {
+            name: n.name.clone(),
+            kind: n.kind.clone(),
+            pins,
+            pour_layer: None,
+            pour_clearance_nm: 300_000,
+            route_width_nm: None,
+            route_layer: None,
+            span: Some(n.span.clone()),
+        });
+    }
+
+    // routes / traces / vias / pours / holes / texts / nc
+    for r in &ast.routes {
+        let from = r.from.as_ref().map(|p| (p.comp.clone().unwrap_or_else(|| "PORT".to_string()), p.pin.clone()));
+        let to = r.to.as_ref().map(|p| (p.comp.clone().unwrap_or_else(|| "PORT".to_string()), p.pin.clone()));
+        routes.push(SngRoute {
+            net: r.net.clone(),
+            from,
+            to,
+            through: r.through.clone(),
+            width_nm: r.width_nm,
+            layer: r.layer,
+            span: Some(r.span.clone()),
+        });
+    }
+    for t in &ast.traces {
+        traces.push(SngTrace {
+            net: t.net.clone(),
+            a: t.a,
+            b: t.b,
+            width_nm: t.width_nm,
+            layer: t.layer,
+            span: Some(t.span.clone()),
+        });
+    }
+    for v in &ast.vias {
+        vias.push(SngVia { net: v.net.clone(), at: v.at, drill_nm: v.drill_nm, dia_nm: v.dia_nm, span: Some(v.span.clone()) });
+    }
+    for p in &ast.pours {
+        // attach pour hints to the matching net (create a placeholder net if needed)
+        let mut found = false;
+        for n in nets.iter_mut() {
+            if n.name == p.net {
+                n.pour_layer = p.layer.or(Some(Layer::BCu));
+                if let Some(c) = p.clearance_nm {
+                    n.pour_clearance_nm = c;
+                }
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            let mut d = Diag::new("ERC_UNKNOWN_NET", "T2_LVS_ERC", &format!("pour references unknown net '{}'", p.net));
+            d.span = Some(p.span.clone());
+            d.fix = Some("declare the net before pouring it".to_string());
+            ctx.diags.push(d);
+        }
+    }
+    for h in &ast.holes {
+        holes.push(SngHole { at: h.at, drill_nm: h.drill_nm, span: Some(h.span.clone()) });
+    }
+    for t in &ast.texts {
+        texts.push(SngText { text: t.text.clone(), at: t.at, font_nm: t.font_nm, side: t.side, span: Some(t.span.clone()) });
+    }
+    for nc in &ast.ncs {
+        let comp = nc.comp.clone().unwrap_or_else(|| "PORT".to_string());
+        ncs.push(SngPinRef { comp, pin: nc.pin.clone(), span: Some(nc.span.clone()) });
+    }
+
+    // route hints (route NET width W layer L without from/to)
+    for r in &ast.routes {
+        if r.from.is_none() {
+            for n in nets.iter_mut() {
+                if n.name == r.net {
+                    if let Some(w) = r.width_nm {
+                        n.route_width_nm = Some(w);
+                    }
+                    if let Some(l) = r.layer {
+                        n.route_layer = Some(l);
+                    }
+                }
+            }
+        }
+    }
+
+    // merge nets that share a pin (block port nets <-> parent nets)
+    let mut pin_owner: HashMap<String, usize> = HashMap::new();
+    let mut dsu = Dsu::new(nets.len());
+    let mut ni = 0usize;
+    while ni < nets.len() {
+        for pr in &nets[ni].pins {
+            let key = format!("{}.{}", pr.comp, pr.pin);
+            match pin_owner.get(&key) {
+                Some(&other) => {
+                    dsu.union(ni, other);
+                }
+                None => {
+                    pin_owner.insert(key, ni);
+                }
+            }
+        }
+        ni += 1;
+    }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    ni = 0;
+    while ni < nets.len() {
+        let r = dsu.find(ni);
+        groups.entry(r).or_insert_with(Vec::new).push(ni);
+        ni += 1;
+    }
+    let mut merged: Vec<SngNet> = Vec::new();
+    let mut net_remap: HashMap<String, String> = HashMap::new();
+    let mut root_keys: Vec<usize> = groups.keys().copied().collect();
+    sort_by(&mut root_keys, |a, b| a.cmp(b));
+    for root in root_keys {
+        let members = match groups.get(&root) {
+            Some(m) => m.clone(),
+            None => continue,
+        };
+        // primary: first top-level net (no '/'), else first member
+        let mut primary = members[0];
+        for &m in &members {
+            if !nets[m].name.contains('/') {
+                primary = m;
+                break;
+            }
+        }
+        let mut out = nets[primary].clone();
+        for &m in &members {
+            if m == primary {
+                continue;
+            }
+            if out.pour_layer.is_none() {
+                out.pour_layer = nets[m].pour_layer;
+            }
+            if out.route_width_nm.is_none() {
+                out.route_width_nm = nets[m].route_width_nm;
+            }
+            if out.route_layer.is_none() {
+                out.route_layer = nets[m].route_layer;
+            }
+            for pr in &nets[m].pins {
+                if !out.pins.iter().any(|x| x.comp == pr.comp && x.pin == pr.pin) {
+                    out.pins.push(pr.clone());
+                }
+            }
+        }
+        // dedupe pins
+        let mut dedup: Vec<SngPinRef> = Vec::new();
+        for pr in out.pins {
+            if !dedup.iter().any(|x| x.comp == pr.comp && x.pin == pr.pin) {
+                dedup.push(pr);
+            }
+        }
+        out.pins = dedup;
+        for &m in &members {
+            net_remap.insert(nets[m].name.clone(), out.name.clone());
+        }
+        merged.push(out);
+    }
+    sort_by(&mut merged, |a, b| a.name.cmp(&b.name));
+    for r in routes.iter_mut() {
+        if let Some(n) = net_remap.get(&r.net) {
+            r.net = n.clone();
+        }
+    }
+    for t in traces.iter_mut() {
+        if let Some(n) = net_remap.get(&t.net) {
+            t.net = n.clone();
+        }
+    }
+    for v in vias.iter_mut() {
+        if let Some(n) = net_remap.get(&v.net) {
+            v.net = n.clone();
+        }
+    }
+
+    // validate pin references against components
+    let mut comp_pins: HashMap<String, Vec<String>> = HashMap::new();
+    for c in &comps {
+        comp_pins.insert(c.refdes.clone(), c.pins.clone());
+    }
+    for n in merged.iter_mut() {
+        let mut keep: Vec<SngPinRef> = Vec::new();
+        for pr in &n.pins {
+            match comp_pins.get(&pr.comp) {
+                None => {
+                    let mut d = Diag::new("ERC_UNKNOWN_PIN", "T2_LVS_ERC", &format!("net '{}' references unknown component '{}'", n.name, pr.comp));
+                    d.span = pr.span.clone();
+                    d.fix = Some(format!("place {} or remove the reference", pr.comp));
+                    ctx.diags.push(d);
+                }
+                Some(pins) => {
+                    if pins.iter().any(|p| p == &pr.pin) {
+                        keep.push(pr.clone());
+                    } else {
+                        let mut d = Diag::new(
+                            "ERC_UNKNOWN_PIN",
+                            "T2_LVS_ERC",
+                            &format!("component '{}' has no pin '{}' (net '{}')", pr.comp, pr.pin, n.name),
+                        );
+                        d.span = pr.span.clone();
+                        d.fix = Some(format!("available pins: {}", pins.join(", ")));
+                        ctx.diags.push(d);
+                    }
+                }
+            }
+        }
+        n.pins = keep;
+    }
+
+    // duplicate refdes
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for c in &comps {
+        let cnt = seen.entry(c.refdes.clone()).or_insert(0);
+        *cnt += 1;
+        if *cnt == 2 {
+            let mut d = Diag::new("ERC_DUPLICATE_REFDES", "T2_LVS_ERC", &format!("duplicate reference designator '{}'", c.refdes));
+            d.span = c.span.clone();
+            d.fix = Some("give each component a unique reference designator".to_string());
+            ctx.diags.push(d);
+        }
+    }
+
+    sort_by(&mut comps, |a, b| a.refdes.cmp(&b.refdes));
+
+    // params
+    let mut params: Vec<(String, i64)> = Vec::new();
+    for p in &ast.params {
+        params.push((p.name.clone(), p.value));
+    }
+    for (k, v) in overrides {
+        let mut found = false;
+        for p in params.iter_mut() {
+            if &p.0 == k {
+                p.1 = *v;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            params.push((k.clone(), *v));
+        }
+    }
+    sort_by(&mut params, |a, b| a.0.cmp(&b.0));
+
+    let fab_name = ast.fab.clone().unwrap_or_else(|| "jlcpcb_2l".to_string());
+    let layer_count = ast.layers.unwrap_or_else(|| if fab_name.contains("4l") { 4 } else { 2 });
+    let width_nm = ast.width_nm.unwrap_or(20_000_000);
+    let height_nm = ast.height_nm.unwrap_or(20_000_000);
+    if ast.width_nm.is_none() || ast.height_nm.is_none() {
+        if ast.kind == FileKind::Board {
+            let mut d = Diag::new("PARSE_NO_SIZE", "PARSE", "board must declare `size W x H`");
+            d.fix = Some("add e.g. `size 30mm x 22mm` inside the board header".to_string());
+            ctx.diags.push(d);
+        }
+    }
+    if let Some(fp) = fab_profile(&fab_name) {
+        if layer_count > fp.layers_max {
+            let mut d = Diag::new(
+                "FAB_LAYERS",
+                "T4_DFM",
+                &format!("fab profile '{}' supports at most {} layers, board requests {}", fp.name, fp.layers_max, layer_count),
+            );
+            d.fix = Some(format!("use layers {} or choose a 4-layer profile such as jlcpcb_4l", fp.layers_max));
+            ctx.diags.push(d);
+        }
+    } else {
+        let mut d = Diag::new("FAB_UNKNOWN", "T4_DFM", &format!("unknown fab profile '{}'", fab_name));
+        d.fix = Some("use jlcpcb_2l, jlcpcb_4l, pcbway_2l or oshpark_2l".to_string());
+        ctx.diags.push(d);
+    }
+
+    Sng {
+        name: ast.name.clone(),
+        title: if ast.title.is_empty() { ast.name.clone() } else { ast.title.clone() },
+        kind: if ast.kind == FileKind::Block { SngKind::Block } else { SngKind::Board },
+        fab_name,
+        width_nm,
+        height_nm,
+        layer_count,
+        soldermask: ast.soldermask.clone().unwrap_or_else(|| "green".to_string()),
+        comps,
+        nets: merged,
+        params,
+        routes,
+        traces,
+        vias,
+        holes,
+        texts,
+        ncs,
+        ports,
+        source_file: ast.file.clone(),
+        source_hash: ast.source_hash.clone(),
+    }
+}
+
+pub fn lower_ast(ast: &FileAst, blocks_dir: &str, overrides: &[(String, i64)]) -> Result<Sng, Vec<Diag>> {
+    let mut ctx = Ctx { blocks_dir: blocks_dir.to_string(), stack: Vec::new(), diags: Vec::new() };
+    let sng = lower_inner(ast, &mut ctx, overrides);
+    if ctx.diags.is_empty() {
+        Ok(sng)
+    } else {
+        Err(ctx.diags)
+    }
+}

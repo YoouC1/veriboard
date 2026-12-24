@@ -1,0 +1,297 @@
+//! Ucamco RS-274X Gerber writer (7 layers: F.Cu, B.Cu, F.Mask, B.Mask,
+//! F.SilkS, B.SilkS, Edge.Cuts; plus In1.Cu/In2.Cu on 4-layer boards).
+//! Coordinates use FSLAX46Y46 (1 unit = 1 nm) and MOMM.
+
+use crate::kernel::geom::{pt, Point, Shape};
+use crate::model::*;
+
+struct Ap {
+    key: String,
+    def: String,
+}
+
+fn ap_id(aps: &mut Vec<Ap>, key: &str, def: &str) -> usize {
+    let mut i = 0usize;
+    while i < aps.len() {
+        if aps[i].key == key {
+            return 10 + i;
+        }
+        i += 1;
+    }
+    aps.push(Ap { key: key.to_string(), def: def.to_string() });
+    10 + aps.len() - 1
+}
+
+fn x(nm: i64) -> String {
+    format!("{}", nm)
+}
+
+fn header(out: &mut String, function: &str) {
+    out.push_str("%TF.GenerationSoftware,VeriBoard,veriboard,0.1.0*%\n");
+    out.push_str(&format!("%TF.FileFunction,{}*%\n", function));
+    out.push_str("%TF.Part,Single*%\n");
+    out.push_str("%TF.SameCoordinates,Original*%\n");
+    out.push_str("%FSLAX46Y46*%\n");
+    out.push_str("%MOMM*%\n");
+    out.push_str("%LPD*%\n");
+    out.push_str("G01*\n");
+    out.push_str("G75*\n");
+}
+
+fn emit_apertures(out: &mut String, aps: &[Ap]) {
+    let mut i = 0usize;
+    while i < aps.len() {
+        out.push_str(&format!("%ADD{}{}*%\n", 10 + i, aps[i].def));
+        i += 1;
+    }
+}
+
+fn flash(out: &mut String, d: usize, p: Point) {
+    out.push_str(&format!("D{}*\n", d));
+    out.push_str(&format!("X{}Y{}D03*\n", x(p.x), x(p.y)));
+}
+
+fn draw(out: &mut String, d: usize, a: Point, b: Point) {
+    out.push_str(&format!("D{}*\n", d));
+    out.push_str(&format!("X{}Y{}D02*\n", x(a.x), x(a.y)));
+    out.push_str(&format!("X{}Y{}D01*\n", x(b.x), x(b.y)));
+}
+
+fn region_rect(out: &mut String, min: Point, max: Point) {
+    out.push_str("G36*\n");
+    out.push_str(&format!("X{}Y{}D02*\n", x(min.x), x(min.y)));
+    out.push_str("G01*\n");
+    out.push_str(&format!("X{}Y{}D01*\n", x(max.x), x(min.y)));
+    out.push_str(&format!("X{}Y{}D01*\n", x(max.x), x(max.y)));
+    out.push_str(&format!("X{}Y{}D01*\n", x(min.x), x(max.y)));
+    out.push_str(&format!("X{}Y{}D01*\n", x(min.x), x(min.y)));
+    out.push_str("G37*\n");
+}
+
+fn region_roundrect(out: &mut String, cx: i64, cy: i64, hw: i64, hh: i64, r: i64) {
+    if r <= 0 {
+        region_rect(out, pt(cx - hw, cy - hh), pt(cx + hw, cy + hh));
+        return;
+    }
+    out.push_str("G36*\n");
+    out.push_str("G01*\n");
+    // start at bottom-left arc bottom point
+    let sx = cx - hw;
+    let sy = cy - hh - r;
+    out.push_str(&format!("X{}Y{}D02*\n", x(sx), x(sy)));
+    // line to bottom-right arc bottom point
+    out.push_str(&format!("X{}Y{}D01*\n", x(cx + hw), x(sy)));
+    // arc to (cx+hw+r, cy-hh), center (cx+hw, cy-hh)
+    out.push_str("G03*\n");
+    out.push_str(&format!("X{}Y{}I{}J{}D01*\n", x(cx + hw + r), x(cy - hh), x(r), x(r)));
+    out.push_str("G01*\n");
+    // line to (cx+hw+r, cy+hh)
+    out.push_str(&format!("X{}Y{}D01*\n", x(cx + hw + r), x(cy + hh)));
+    // arc to (cx+hw, cy+hh+r), center (cx+hw, cy+hh)
+    out.push_str("G03*\n");
+    out.push_str(&format!("X{}Y{}I{}J{}D01*\n", x(cx + hw), x(cy + hh + r), x(0), x(r)));
+    out.push_str("G01*\n");
+    // line to (cx-hw, cy+hh+r)
+    out.push_str(&format!("X{}Y{}D01*\n", x(cx - hw), x(cy + hh + r)));
+    // arc to (cx-hw-r, cy+hh), center (cx-hw, cy+hh)
+    out.push_str("G03*\n");
+    out.push_str(&format!("X{}Y{}I{}J{}D01*\n", x(cx - hw - r), x(cy + hh), x(-r), x(0)));
+    out.push_str("G01*\n");
+    // line to (cx-hw-r, cy-hh)
+    out.push_str(&format!("X{}Y{}D01*\n", x(cx - hw - r), x(cy - hh)));
+    // arc to (cx-hw, cy-hh-r), center (cx-hw, cy-hh)
+    out.push_str("G03*\n");
+    out.push_str(&format!("X{}Y{}I{}J{}D01*\n", x(cx - hw), x(cy - hh - r), x(0), x(-r)));
+    out.push_str("G01*\n");
+    out.push_str("G37*\n");
+}
+
+/// Emit a pad shape (expanded by `expand`) as a flash or a region.
+fn emit_shape(out: &mut String, aps: &mut Vec<Ap>, s: &Shape, expand: i64) {
+    match s {
+        Shape::Circle { c, r } => {
+            let rr = *r + expand;
+            let d = ap_id(aps, &format!("C,{}", rr * 2), &format!("C,{:.6}", (rr * 2) as f64 / 1_000_000.0));
+            flash(out, d, *c);
+        }
+        Shape::Capsule { a, b, r } => {
+            let rr = *r + expand;
+            let dx = (a.x - b.x).abs();
+            let dy = (a.y - b.y).abs();
+            let (w, h) = if dx >= dy { (dx + 2 * rr, 2 * rr) } else { (2 * rr, dy + 2 * rr) };
+            let cx = (a.x + b.x) / 2;
+            let cy = (a.y + b.y) / 2;
+            let d = ap_id(
+                aps,
+                &format!("O,{}x{}", w, h),
+                &format!("O,{:.6}X{:.6}", w as f64 / 1_000_000.0, h as f64 / 1_000_000.0),
+            );
+            flash(out, d, pt(cx, cy));
+        }
+        Shape::Rect { c, hw, hh, r } => {
+            if *r + expand <= 0 {
+                let w = 2 * (*hw + expand);
+                let h = 2 * (*hh + expand);
+                let d = ap_id(
+                    aps,
+                    &format!("R,{}x{}", w, h),
+                    &format!("R,{:.6}X{:.6}", w as f64 / 1_000_000.0, h as f64 / 1_000_000.0),
+                );
+                flash(out, d, *c);
+            } else {
+                region_roundrect(out, c.x, c.y, *hw + expand, *hh + expand, *r + expand);
+            }
+        }
+        Shape::Poly { pts } => {
+            if pts.len() >= 3 {
+                let mut min_x = pts[0].x;
+                let mut max_x = pts[0].x;
+                let mut min_y = pts[0].y;
+                let mut max_y = pts[0].y;
+                for p in pts {
+                    if p.x < min_x {
+                        min_x = p.x;
+                    }
+                    if p.x > max_x {
+                        max_x = p.x;
+                    }
+                    if p.y < min_y {
+                        min_y = p.y;
+                    }
+                    if p.y > max_y {
+                        max_y = p.y;
+                    }
+                }
+                region_rect(out, pt(min_x, min_y), pt(max_x, max_y));
+            }
+        }
+    }
+}
+
+fn layer_function(layer: Layer, layer_count: u8) -> String {
+    match layer {
+        Layer::FCu => "Copper,L1,Top".to_string(),
+        Layer::In1Cu => "Copper,L2,Inr".to_string(),
+        Layer::In2Cu => "Copper,L3,Inr".to_string(),
+        Layer::BCu => {
+            if layer_count >= 4 {
+                "Copper,L4,Bot".to_string()
+            } else {
+                "Copper,L2,Bot".to_string()
+            }
+        }
+    }
+}
+
+fn copper_layer(board: &Board, layer: Layer) -> String {
+    let mut out = String::new();
+    header(&mut out, &layer_function(layer, board.layer_count));
+    let mut aps: Vec<Ap> = Vec::new();
+    let mut body = String::new();
+    // pads
+    for p in &board.pads {
+        if (p.layer_mask & layer.bit()) != 0 {
+            emit_shape(&mut body, &mut aps, &p.shape, 0);
+        }
+    }
+    // vias
+    for v in &board.vias {
+        let d = ap_id(&mut aps, &format!("C,{}", v.dia), &format!("C,{:.6}", v.dia as f64 / 1_000_000.0));
+        flash(&mut body, d, v.at);
+    }
+    // traces
+    for t in &board.traces {
+        if t.layer == layer {
+            let d = ap_id(&mut aps, &format!("C,{}", t.width), &format!("C,{:.6}", t.width as f64 / 1_000_000.0));
+            draw(&mut body, d, t.a, t.b);
+        }
+    }
+    // pours
+    for p in &board.pours {
+        if p.layer == layer {
+            region_rect(&mut body, p.min, p.max);
+        }
+    }
+    emit_apertures(&mut out, &aps);
+    out.push_str(&body);
+    out.push_str("M02*\n");
+    out
+}
+
+fn mask_layer(board: &Board, side: Side) -> String {
+    let mut out = String::new();
+    header(&mut out, if side == Side::Top { "Soldermask,Top" } else { "Soldermask,Bot" });
+    let mut aps: Vec<Ap> = Vec::new();
+    let mut body = String::new();
+    let e = board.fab.mask_expansion_nm;
+    let bit = side.layer().bit();
+    for p in &board.pads {
+        if !p.mask_open {
+            continue;
+        }
+        let on_side = if p.is_tht { true } else { (p.layer_mask & bit) != 0 };
+        if on_side {
+            emit_shape(&mut body, &mut aps, &p.shape, e);
+        }
+    }
+    for h in &board.holes {
+        let d = ap_id(&mut aps, &format!("C,{}", h.drill + 100_000), &format!("C,{:.6}", (h.drill + 100_000) as f64 / 1_000_000.0));
+        flash(&mut body, d, h.at);
+    }
+    emit_apertures(&mut out, &aps);
+    out.push_str(&body);
+    out.push_str("M02*\n");
+    out
+}
+
+fn silk_layer(board: &Board, side: Side) -> String {
+    let mut out = String::new();
+    header(&mut out, if side == Side::Top { "Legend,Top" } else { "Legend,Bot" });
+    let mut aps: Vec<Ap> = Vec::new();
+    let mut body = String::new();
+    for s in &board.silk {
+        if s.side == side {
+            let d = ap_id(&mut aps, &format!("C,{}", s.width), &format!("C,{:.6}", s.width as f64 / 1_000_000.0));
+            draw(&mut body, d, s.a, s.b);
+        }
+    }
+    emit_apertures(&mut out, &aps);
+    out.push_str(&body);
+    out.push_str("M02*\n");
+    out
+}
+
+fn edge_layer(board: &Board) -> String {
+    let mut out = String::new();
+    header(&mut out, "Profile,NP");
+    let mut aps: Vec<Ap> = Vec::new();
+    let mut body = String::new();
+    let d = ap_id(&mut aps, "C,100000", "C,0.100000");
+    let w = board.width;
+    let h = board.height;
+    draw(&mut body, d, pt(0, 0), pt(w, 0));
+    draw(&mut body, d, pt(w, 0), pt(w, h));
+    draw(&mut body, d, pt(w, h), pt(0, h));
+    draw(&mut body, d, pt(0, h), pt(0, 0));
+    emit_apertures(&mut out, &aps);
+    out.push_str(&body);
+    out.push_str("M02*\n");
+    out
+}
+
+/// Return (filename, content) for every Gerber layer.
+pub fn gerber_files(board: &Board) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    out.push(("F_Cu.gbr".to_string(), copper_layer(board, Layer::FCu)));
+    if board.layer_count >= 4 {
+        out.push(("In1_Cu.gbr".to_string(), copper_layer(board, Layer::In1Cu)));
+        out.push(("In2_Cu.gbr".to_string(), copper_layer(board, Layer::In2Cu)));
+    }
+    out.push(("B_Cu.gbr".to_string(), copper_layer(board, Layer::BCu)));
+    out.push(("F_Mask.gbr".to_string(), mask_layer(board, Side::Top)));
+    out.push(("B_Mask.gbr".to_string(), mask_layer(board, Side::Bottom)));
+    out.push(("F_SilkS.gbr".to_string(), silk_layer(board, Side::Top)));
+    out.push(("B_SilkS.gbr".to_string(), silk_layer(board, Side::Bottom)));
+    out.push(("Edge_Cuts.gbr".to_string(), edge_layer(board)));
+    out
+}

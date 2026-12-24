@@ -1,0 +1,191 @@
+//! Deterministic lexer with byte/line/column spans.
+
+use crate::model::{Diag, Span};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TokKind {
+    Ident,
+    Num,
+    Str,
+    Punct,
+    Eof,
+}
+
+#[derive(Clone, Debug)]
+pub struct Token {
+    pub kind: TokKind,
+    pub text: String,
+    pub line: u32,
+    pub col: u32,
+    pub len: u32,
+}
+
+impl Token {
+    pub fn span(&self, file: &str) -> Span {
+        Span::new(file, self.line, self.col, self.len)
+    }
+    pub fn is_punct(&self, p: &str) -> bool {
+        self.kind == TokKind::Punct && self.text == p
+    }
+    pub fn is_ident(&self, s: &str) -> bool {
+        self.kind == TokKind::Ident && self.text == s
+    }
+}
+
+pub fn lex(file: &str, src: &str) -> Result<Vec<Token>, Diag> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut line: u32 = 1;
+    let mut col: u32 = 1;
+    let mut out: Vec<Token> = Vec::new();
+    while i < n {
+        let c = bytes[i];
+        // whitespace
+        if c == b' ' || c == b'\t' || c == b'\r' {
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if c == b'\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+        // comments: # ... or // ...
+        if c == b'#' || (c == b'/' && i + 1 < n && bytes[i + 1] == b'/') {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+                col += 1;
+            }
+            continue;
+        }
+        // strings
+        if c == b'"' {
+            let start_line = line;
+            let start_col = col;
+            i += 1;
+            col += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < n {
+                let b = bytes[i];
+                if b == b'"' {
+                    i += 1;
+                    col += 1;
+                    closed = true;
+                    break;
+                }
+                if b == b'\\' && i + 1 < n {
+                    let e = bytes[i + 1];
+                    match e {
+                        b'n' => s.push('\n'),
+                        b't' => s.push('\t'),
+                        b'r' => s.push('\r'),
+                        b'"' => s.push('"'),
+                        b'\\' => s.push('\\'),
+                        other => s.push(other as char),
+                    }
+                    i += 2;
+                    col += 2;
+                    continue;
+                }
+                if b == b'\n' {
+                    line += 1;
+                    col = 1;
+                    i += 1;
+                    s.push('\n');
+                    continue;
+                }
+                // copy one UTF-8 scalar
+                let len = utf8_len(b);
+                let end = (i + len).min(n);
+                match std::str::from_utf8(&bytes[i..end]) {
+                    Ok(chunk) => s.push_str(chunk),
+                    Err(_) => s.push('\u{fffd}'),
+                }
+                i = end;
+                col += 1;
+            }
+            if !closed {
+                let mut d = Diag::new("PARSE_LEX", "PARSE", "unterminated string literal");
+                d.span = Some(Span::new(file, start_line, start_col, 1));
+                d.fix = Some("close the string with a double quote".to_string());
+                return Err(d);
+            }
+            out.push(Token { kind: TokKind::Str, text: s, line: start_line, col: start_col, len: 1 });
+            continue;
+        }
+        // numbers: digits, optional fraction, optional unit letters
+        if c.is_ascii_digit() {
+            let start = i;
+            let start_col = col;
+            while i < n && bytes[i].is_ascii_digit() {
+                i += 1;
+                col += 1;
+            }
+            if i + 1 < n && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                i += 1;
+                col += 1;
+                while i < n && bytes[i].is_ascii_digit() {
+                    i += 1;
+                    col += 1;
+                }
+            }
+            while i < n && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                i += 1;
+                col += 1;
+            }
+            let text = String::from_utf8_lossy(&bytes[start..i]).to_string();
+            out.push(Token { kind: TokKind::Num, text, line, col: start_col, len: (i - start) as u32 });
+            continue;
+        }
+        // identifiers (allow leading @ for block refs like @blocks/foo? no, paths are strings)
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            let start_col = col;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+                col += 1;
+            }
+            let text = String::from_utf8_lossy(&bytes[start..i]).to_string();
+            out.push(Token { kind: TokKind::Ident, text, line, col: start_col, len: (i - start) as u32 });
+            continue;
+        }
+        // arrow
+        if c == b'-' && i + 1 < n && bytes[i + 1] == b'>' {
+            out.push(Token { kind: TokKind::Punct, text: "->".to_string(), line, col, len: 2 });
+            i += 2;
+            col += 2;
+            continue;
+        }
+        // single-char punctuation
+        if b"{}()[]:,=.+-*/;<>!@".contains(&c) {
+            out.push(Token { kind: TokKind::Punct, text: (c as char).to_string(), line, col, len: 1 });
+            i += 1;
+            col += 1;
+            continue;
+        }
+        let mut d = Diag::new("PARSE_LEX", "PARSE", &format!("unexpected character '{}'", c as char));
+        d.span = Some(Span::new(file, line, col, 1));
+        d.fix = Some("remove the character or quote it in a string".to_string());
+        return Err(d);
+    }
+    out.push(Token { kind: TokKind::Eof, text: String::new(), line, col, len: 0 });
+    Ok(out)
+}
+
+fn utf8_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b >> 5 == 0b110 {
+        2
+    } else if b >> 4 == 0b1110 {
+        3
+    } else if b >> 3 == 0b11110 {
+        4
+    } else {
+        1
+    }
+}

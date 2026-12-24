@@ -1,0 +1,178 @@
+//! Immutable AST produced by the LL(1) parser and lowered into the SNG.
+
+use crate::kernel::geom::Point;
+use crate::model::{Layer, NetKind, Side, Span};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileKind {
+    Board,
+    Block,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportAst {
+    pub name: String,
+    pub path: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParamAst {
+    pub name: String,
+    pub value: i64,
+    pub is_len: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct PortAst {
+    pub name: String,
+    pub kind: NetKind,
+    pub at: Point,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct PinRefAst {
+    pub comp: Option<String>,
+    pub pin: String,
+    pub span: Span,
+}
+
+impl PinRefAst {
+    pub fn label(&self) -> String {
+        match &self.comp {
+            Some(c) => format!("{}.{}", c, self.pin),
+            None => self.pin.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NetAst {
+    pub name: String,
+    pub kind: NetKind,
+    pub pins: Vec<PinRefAst>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaceAst {
+    pub refdes: String,
+    pub footprint: String,
+    pub value: Option<String>,
+    pub lcsc: Option<String>,
+    pub at: Option<Point>,
+    pub rot: u16,
+    pub side: Side,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct RouteAst {
+    pub net: String,
+    pub from: Option<PinRefAst>,
+    pub to: Option<PinRefAst>,
+    pub through: Vec<Point>,
+    pub width_nm: Option<i64>,
+    pub layer: Option<Layer>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraceAst {
+    pub net: String,
+    pub a: Point,
+    pub b: Point,
+    pub width_nm: Option<i64>,
+    pub layer: Option<Layer>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ViaAst {
+    pub net: String,
+    pub at: Point,
+    pub drill_nm: Option<i64>,
+    pub dia_nm: Option<i64>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct PourAst {
+    pub net: String,
+    pub layer: Option<Layer>,
+    pub clearance_nm: Option<i64>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct HoleAst {
+    pub at: Point,
+    pub drill_nm: i64,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextAst {
+    pub text: String,
+    pub at: Point,
+    pub font_nm: i64,
+    pub side: Side,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileAst {
+    pub kind: FileKind,
+    pub name: String,
+    pub title: String,
+    pub fab: Option<String>,
+    pub width_nm: Option<i64>,
+    pub height_nm: Option<i64>,
+    pub layers: Option<u8>,
+    pub soldermask: Option<String>,
+    pub imports: Vec<ImportAst>,
+    pub params: Vec<ParamAst>,
+    pub ports: Vec<PortAst>,
+    pub nets: Vec<NetAst>,
+    pub places: Vec<PlaceAst>,
+    pub routes: Vec<RouteAst>,
+    pub traces: Vec<TraceAst>,
+    pub vias: Vec<ViaAst>,
+    pub pours: Vec<PourAst>,
+    pub holes: Vec<HoleAst>,
+    pub texts: Vec<TextAst>,
+    pub ncs: Vec<PinRefAst>,
+    pub file: String,
+    pub source_hash: String,
+}
+
+impl FileAst {
+    pub fn new(kind: FileKind, name: &str, file: &str, source_hash: &str) -> FileAst {
+        FileAst {
+            kind,
+            name: name.to_string(),
+            title: String::new(),
+            fab: None,
+            width_nm: None,
+            height_nm: None,
+            layers: None,
+            soldermask: None,
+            imports: Vec::new(),
+            params: Vec::new(),
+            ports: Vec::new(),
+            nets: Vec::new(),
+            places: Vec::new(),
+            routes: Vec::new(),
+            traces: Vec::new(),
+            vias: Vec::new(),
+            pours: Vec::new(),
+            holes: Vec::new(),
+            texts: Vec::new(),
+            ncs: Vec::new(),
+            file: file.to_string(),
+            source_hash: source_hash.to_string(),
+        }
+    }
+}

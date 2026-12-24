@@ -1,0 +1,333 @@
+//! Native MCP server: JSON-RPC 2.0 over stdio (newline-delimited messages).
+//! Tools: validate_board, compile_board, render_preview, explore_variants,
+//! inspect_block, list_fab_profiles.
+
+use crate::cli::{export_all, report_to_json};
+use crate::engine::blocks_builtin::builtin_block;
+use crate::engine::fab::list_fab_profiles;
+use crate::engine::variants::explore_variants;
+use crate::json::{parse, to_string, to_string_pretty, Json};
+use crate::model::*;
+use crate::pipeline::{compile_source, CompileOpts};
+use crate::render::png::render_png;
+use crate::render::svg::render_svg;
+use crate::render::RenderOpts;
+use std::io::{BufRead, Write};
+use std::time::Instant;
+
+fn error_response(id: Json, code: i64, message: &str) -> Json {
+    Json::obj(vec![
+        ("jsonrpc", Json::s("2.0")),
+        ("id", id),
+        ("error", Json::obj(vec![("code", Json::i(code)), ("message", Json::s(message))])),
+    ])
+}
+
+fn schema(props: Vec<(&str, Json)>, required: Vec<&str>) -> Json {
+    let mut p: Vec<(String, Json)> = Vec::new();
+    for (k, v) in props {
+        p.push((k.to_string(), v));
+    }
+    Json::obj(vec![
+        ("type", Json::s("object")),
+        ("properties", Json::Obj(p)),
+        ("required", Json::Arr(required.iter().map(|r| Json::s(r)).collect())),
+    ])
+}
+
+fn prop_str(desc: &str) -> Json {
+    Json::obj(vec![("type", Json::s("string")), ("description", Json::s(desc))])
+}
+
+fn prop_int(desc: &str) -> Json {
+    Json::obj(vec![("type", Json::s("integer")), ("description", Json::s(desc))])
+}
+
+fn tool_defs() -> Vec<Json> {
+    vec![
+        Json::obj(vec![
+            ("name", Json::s("validate_board")),
+            ("description", Json::s("Parse, route and formally verify a .vb board or block (DRC/ERC/LVS/DFM/IPC-2221). Returns structured diagnostics with exact counterexamples and fix suggestions.")),
+            ("inputSchema", schema(vec![("source", prop_str("VeriBoard DSL source text")), ("path", prop_str("Path to a .vb file")), ("fab", prop_str("Fab profile override"))], vec![])),
+        ]),
+        Json::obj(vec![
+            ("name", Json::s("compile_board")),
+            ("description", Json::s("Verify and export a board: Gerber RS-274X, Excellon drill, BOM.csv, CPL.csv, .kicad_pcb, SVG/PNG previews and veriboard.cert.json.")),
+            ("inputSchema", schema(vec![("source", prop_str("VeriBoard DSL source text")), ("path", prop_str("Path to a .vb file")), ("out_dir", prop_str("Output directory")), ("fab", prop_str("Fab profile override")), ("theme", prop_str("Render theme: green|black|white|blue"))], vec![])),
+        ]),
+        Json::obj(vec![
+            ("name", Json::s("render_preview")),
+            ("description", Json::s("Render a top or bottom board preview to SVG or PNG (deterministic software rasterizer).")),
+            ("inputSchema", schema(vec![("source", prop_str("VeriBoard DSL source text")), ("path", prop_str("Path to a .vb file")), ("out", prop_str("Output file (.svg or .png)")), ("theme", prop_str("green|black|white|blue")), ("width", prop_int("Image width in px")), ("height", prop_int("Image height in px")), ("side", prop_str("top|bottom"))], vec![("out")])),
+        ]),
+        Json::obj(vec![
+            ("name", Json::s("explore_variants")),
+            ("description", Json::s("Generate N routing/width variants and rank them on a Pareto frontier (area, trace length, vias, ampacity margin, clearance margin).")),
+            ("inputSchema", schema(vec![("source", prop_str("VeriBoard DSL source text")), ("path", prop_str("Path to a .vb file")), ("count", prop_int("Number of variants (default 12)")), ("seed", prop_int("Deterministic seed"))], vec![])),
+        ]),
+        Json::obj(vec![
+            ("name", Json::s("inspect_block")),
+            ("description", Json::s("Inspect a Verified Circuit Block: ports, components, size and proof status.")),
+            ("inputSchema", schema(vec![("name", prop_str("Block name, e.g. usb_c_pd_sink"))], vec![("name")])),
+        ]),
+        Json::obj(vec![
+            ("name", Json::s("list_fab_profiles")),
+            ("description", Json::s("List fabrication house design-rule profiles and their limits.")),
+            ("inputSchema", schema(vec![], vec![])),
+        ]),
+    ]
+}
+
+fn tool_result(text: &str, is_error: bool) -> Json {
+    Json::obj(vec![
+        ("content", Json::Arr(vec![Json::obj(vec![("type", Json::s("text")), ("text", Json::s(text))])])),
+        ("isError", Json::b(is_error)),
+    ])
+}
+
+fn args_source(args: &Json) -> Result<(String, String, CompileOpts), String> {
+    let mut opts = CompileOpts::default_opts();
+    if let Some(f) = args.get("fab").and_then(|v| v.as_str()) {
+        opts.fab_override = Some(f.to_string());
+    }
+    if let Some(s) = args.get("source").and_then(|v| v.as_str()) {
+        return Ok((s.to_string(), "mcp.vb".to_string(), opts));
+    }
+    if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+        match std::fs::read_to_string(p) {
+            Ok(s) => return Ok((s, p.to_string(), opts)),
+            Err(e) => return Err(format!("cannot read '{}': {}", p, e)),
+        }
+    }
+    Err("provide either 'source' or 'path'".to_string())
+}
+
+fn call_tool(params: &Json) -> Result<Json, (i64, String)> {
+    let name = params.str_or("name", "");
+    let args = params.get("arguments").cloned().unwrap_or(Json::obj(vec![]));
+    match name.as_str() {
+        "validate_board" => {
+            let (src, file, opts) = match args_source(&args) {
+                Ok(v) => v,
+                Err(e) => return Ok(tool_result(&e, true)),
+            };
+            let res = compile_source(&src, &file, &opts);
+            let j = report_to_json(&res);
+            Ok(tool_result(&to_string_pretty(&j), !res.report.ok))
+        }
+        "compile_board" => {
+            let (src, file, opts) = match args_source(&args) {
+                Ok(v) => v,
+                Err(e) => return Ok(tool_result(&e, true)),
+            };
+            let res = compile_source(&src, &file, &opts);
+            if !res.report.ok {
+                let j = report_to_json(&res);
+                return Ok(tool_result(&to_string_pretty(&j), true));
+            }
+            let board = match &res.board {
+                Some(b) => b,
+                None => return Ok(tool_result("no board produced", true)),
+            };
+            let out_dir = args.str_or("out_dir", &format!("dist/{}", board.name));
+            let theme = args.str_or("theme", &board.soldermask);
+            if let Err(e) = std::fs::create_dir_all(&out_dir) {
+                return Ok(tool_result(&format!("failed to create out_dir '{}': {}", out_dir, e), true));
+            }
+            if let Err(e) = std::fs::write(format!("{}/{}.cert.json", out_dir, board.name), res.cert_json.as_bytes()) {
+                return Ok(tool_result(&format!("failed to write cert: {}", e), true));
+            }
+            let eo = export_all(board, &out_dir, &theme, (900, 630), true, true);
+            let mut j = report_to_json(&res);
+            if let Json::Obj(items) = &mut j {
+                items.push(("out_dir".to_string(), Json::s(&out_dir)));
+                items.push((
+                    "outputs".to_string(),
+                    Json::Arr(eo.files.iter().map(|(p, n)| Json::obj(vec![("path", Json::s(p)), ("bytes", Json::i(*n as i64))])).collect()),
+                ));
+                items.push(("export_ms".to_string(), Json::n(eo.export_ms_x100 as f64 / 100.0)));
+                items.push(("render_ms".to_string(), Json::n(eo.render_ms_x100 as f64 / 100.0)));
+            }
+            Ok(tool_result(&to_string_pretty(&j), false))
+        }
+        "render_preview" => {
+            let (src, file, opts) = match args_source(&args) {
+                Ok(v) => v,
+                Err(e) => return Ok(tool_result(&e, true)),
+            };
+            let out = args.str_or("out", "");
+            if out.is_empty() {
+                return Ok(tool_result("missing 'out' path", true));
+            }
+            let res = compile_source(&src, &file, &opts);
+            if !res.report.ok {
+                let j = report_to_json(&res);
+                return Ok(tool_result(&to_string_pretty(&j), true));
+            }
+            let board = match &res.board {
+                Some(b) => b,
+                None => return Ok(tool_result("no board produced", true)),
+            };
+            let mut ro = RenderOpts::default_for(if args.str_or("side", "top") == "bottom" { Side::Bottom } else { Side::Top });
+            ro.theme = args.str_or("theme", &board.soldermask);
+            ro.width = args.i64_or("width", 900).max(64) as u32;
+            ro.height = args.i64_or("height", 630).max(64) as u32;
+            let t0 = Instant::now();
+            let bytes: Vec<u8> = if out.ends_with(".svg") { render_svg(board, &ro).into_bytes() } else { render_png(board, &ro) };
+            let ms = t0.elapsed().as_micros() as i64 / 10;
+            if let Some(parent) = std::path::Path::new(&out).parent() {
+                if !parent.as_os_str().is_empty() {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        return Ok(tool_result(&format!("failed to create directory: {}", e), true));
+                    }
+                }
+            }
+            if let Err(e) = std::fs::write(&out, &bytes) {
+                return Ok(tool_result(&format!("failed to write '{}': {}", out, e), true));
+            }
+            let j = Json::obj(vec![
+                ("ok", Json::b(true)),
+                ("out", Json::s(&out)),
+                ("bytes", Json::i(bytes.len() as i64)),
+                ("render_ms", Json::n(ms as f64 / 100.0)),
+            ]);
+            Ok(tool_result(&to_string_pretty(&j), false))
+        }
+        "explore_variants" => {
+            let (src, file, opts) = match args_source(&args) {
+                Ok(v) => v,
+                Err(e) => return Ok(tool_result(&e, true)),
+            };
+            let count = args.i64_or("count", 12).max(1).min(64) as usize;
+            let seed = args.i64_or("seed", 20261224) as u64;
+            let (json, results) = explore_variants(&src, &file, &opts, count, seed);
+            let any_ok = results.iter().any(|r| r.ok);
+            Ok(tool_result(&json, !any_ok))
+        }
+        "inspect_block" => {
+            let bname = args.str_or("name", "");
+            let (src, file) = match builtin_block(&bname) {
+                Some(s) => (s.to_string(), format!("@blocks/{}", bname)),
+                None => {
+                    let path = format!("blocks/{}.vb", bname);
+                    match std::fs::read_to_string(&path) {
+                        Ok(s) => (s, path),
+                        Err(_) => return Ok(tool_result(&format!("unknown block '{}'", bname), true)),
+                    }
+                }
+            };
+            let opts = CompileOpts::default_opts();
+            let res = compile_source(&src, &file, &opts);
+            let mut j = report_to_json(&res);
+            if let Json::Obj(items) = &mut j {
+                if let Some(sng) = &res.sng {
+                    items.push((
+                        "ports".to_string(),
+                        Json::Arr(
+                            sng.ports
+                                .iter()
+                                .map(|p| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(&p.name)),
+                                        ("type", Json::s(&p.kind.label())),
+                                        ("at_mm", Json::arr(vec![Json::n(p.at.x as f64 / 1e6), Json::n(p.at.y as f64 / 1e6)])),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ));
+                    items.push((
+                        "components".to_string(),
+                        Json::Arr(
+                            sng.comps
+                                .iter()
+                                .filter(|c| c.refdes != "PORT")
+                                .map(|c| {
+                                    Json::obj(vec![
+                                        ("refdes", Json::s(&c.refdes)),
+                                        ("footprint", Json::s(&c.footprint)),
+                                        ("value", Json::s(&c.value)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ));
+                }
+            }
+            Ok(tool_result(&to_string_pretty(&j), !res.report.ok))
+        }
+        "list_fab_profiles" => {
+            let mut arr: Vec<Json> = Vec::new();
+            for p in list_fab_profiles() {
+                arr.push(Json::obj(vec![
+                    ("name", Json::s(&p.name)),
+                    ("layers_max", Json::i(p.layers_max as i64)),
+                    ("min_trace_um", Json::i(p.min_trace_nm / 1000)),
+                    ("min_clearance_um", Json::i(p.min_clearance_nm / 1000)),
+                    ("min_drill_um", Json::i(p.min_drill_nm / 1000)),
+                    ("min_annular_ring_um", Json::i(p.min_annular_ring_nm / 1000)),
+                    ("min_hole_to_hole_um", Json::i(p.min_hole_to_hole_nm / 1000)),
+                    ("edge_clearance_um", Json::i(p.edge_clearance_nm / 1000)),
+                    ("silk_min_width_um", Json::i(p.silk_min_width_nm / 1000)),
+                    ("mask_expansion_um", Json::i(p.mask_expansion_nm / 1000)),
+                    ("copper_oz", Json::n(p.copper_oz_x100 as f64 / 100.0)),
+                ]));
+            }
+            Ok(tool_result(&to_string_pretty(&Json::Arr(arr)), false))
+        }
+        other => Ok(tool_result(&format!("unknown tool '{}'", other), true)),
+    }
+}
+
+pub fn serve() -> i32 {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let lines = stdin.lock().lines();
+    for line in lines {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req = match parse(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = error_response(Json::Null, -32700, &format!("parse error: {}", e));
+                let _ = writeln!(out, "{}", to_string(&resp));
+                let _ = out.flush();
+                continue;
+            }
+        };
+        let is_notification = req.get("id").is_none();
+        let id = req.get("id").cloned().unwrap_or(Json::Null);
+        let method = req.str_or("method", "");
+        let params = req.get("params").cloned().unwrap_or(Json::obj(vec![]));
+        let resp: Result<Json, (i64, String)> = match method.as_str() {
+            "initialize" => Ok(Json::obj(vec![
+                ("protocolVersion", Json::s("2024-11-05")),
+                ("capabilities", Json::obj(vec![("tools", Json::obj(vec![]))])),
+                ("serverInfo", Json::obj(vec![("name", Json::s("veriboard")), ("version", Json::s(VERSION))])),
+            ])),
+            "notifications/initialized" | "initialized" => Ok(Json::Null),
+            "ping" => Ok(Json::obj(vec![])),
+            "tools/list" => Ok(Json::obj(vec![("tools", Json::Arr(tool_defs()))])),
+            "tools/call" => call_tool(&params),
+            other => Err((-32601, format!("method not found: {}", other))),
+        };
+        if is_notification {
+            continue;
+        }
+        let response = match resp {
+            Ok(result) => Json::obj(vec![("jsonrpc", Json::s("2.0")), ("id", id), ("result", result)]),
+            Err((code, msg)) => error_response(id, code, &msg),
+        };
+        let _ = writeln!(out, "{}", to_string(&response));
+        let _ = out.flush();
+    }
+    0
+}
+

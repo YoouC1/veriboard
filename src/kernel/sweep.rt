@@ -1,0 +1,92 @@
+//! Deterministic sweep-line planar spatial index.
+//!
+//! Boxes are swept in increasing `min_x`.  The active set is a `BTreeMap`
+//! keyed by `(min_y, index)` so a y-range query costs O(log N + k), and a
+//! min-heap on `max_x` expires boxes lazily.  Total cost is O((N + K) log N)
+//! where K is the number of overlapping AABB pairs; the output is sorted and
+//! therefore fully deterministic.  Theorem 1 uses it to enumerate every
+//! candidate copper pair without missing a single one.
+
+use super::geom::Aabb;
+use super::sort::sort_by;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+
+#[inline]
+pub fn aabb_overlap(a: Aabb, b: Aabb) -> bool
+    ensures { result == aabb_overlap(b, a) }
+{
+    a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
+}
+
+/// Enumerate every pair (i < j) of boxes whose AABBs overlap, in sorted order.
+pub fn sweep_pairs(boxes: &[Aabb]) -> Vec<(usize, usize)>
+    ensures { forall i: usize, j: usize. (i < j && j < boxes.len()) ==> (result.contains((i, j)) == aabb_overlap(boxes[i], boxes[j])) }
+    ensures { result.len() <= boxes.len() * boxes.len() / 2 }
+{
+    let n = boxes.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    sort_by(&mut order, |&i, &j| boxes[i].min_x.cmp(&boxes[j].min_x).then(i.cmp(&j)));
+    let mut active: BTreeMap<(i64, usize), ()> = BTreeMap::new();
+    let mut expiry: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::new();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut oi = 0usize;
+    while oi < n {
+        let i = order[oi];
+        let bi = boxes[i];
+        loop {
+            let top = match expiry.peek() {
+                Some(v) => *v,
+                None => break,
+            };
+            let Reverse((max_x, j)) = top;
+            if max_x < bi.min_x {
+                expiry.pop();
+                active.remove(&(boxes[j].min_y, j));
+            } else {
+                break;
+            }
+        }
+        let lo = (i64::MIN, 0usize);
+        let hi = (bi.max_y, usize::MAX);
+        for (&(min_y, j), _) in active.range(lo..=hi) {
+            let _ = min_y;
+            let bj = boxes[j];
+            if bj.max_y >= bi.min_y {
+                let (a, b) = if j < i { (j, i) } else { (i, j) };
+                out.push((a, b));
+            }
+        }
+        active.insert((bi.min_y, i), ());
+        expiry.push(Reverse((bi.max_x, i)));
+        oi += 1;
+    }
+    sort_by(&mut out, |a, b| a.cmp(b));
+    out
+}
+
+/// Reference O(N^2) implementation used only by the kernel self-check.
+pub fn sweep_pairs_reference(boxes: &[Aabb]) -> Vec<(usize, usize)> {
+    let n = boxes.len();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let mut j = i + 1;
+        while j < n {
+            if aabb_overlap(boxes[i], boxes[j]) {
+                out.push((i, j));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Verification target: the sweep-line index reports exactly the overlapping AABB pairs.
+pub fn sweep_pairs_proved(boxes: &[Aabb]) -> Vec<(usize, usize)>
+    ensures { forall i: usize, j: usize. (i < j && j < boxes.len()) ==> (result.contains((i, j)) == aabb_overlap(boxes[i], boxes[j])) }
+    ensures { result == sweep_pairs_reference(boxes) }
+{
+    sweep_pairs(boxes)
+}

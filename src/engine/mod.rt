@@ -1,0 +1,13 @@
+//! VeriBoard engine: fab profiles, footprints, lowering, layout, routing,
+//! pours, verification, certificates and variants.
+
+pub mod fab;
+pub mod footprints;
+pub mod blocks_builtin;
+pub mod lower;
+pub mod layout;
+pub mod router;
+pub mod pour;
+pub mod verify;
+pub mod cert;
+pub mod variants;

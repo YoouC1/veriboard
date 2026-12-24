@@ -1,0 +1,108 @@
+//! Fabrication house design-rule profiles (JLCPCB, PCBWay, OSH Park).
+
+use crate::model::FabProfile;
+
+fn mm(v: i64) -> i64 {
+    v * 1_000_000
+}
+
+fn um(v: i64) -> i64 {
+    v * 1_000
+}
+
+pub fn fab_profile(name: &str) -> Option<FabProfile> {
+    let key = name.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "jlcpcb_2l" | "jlcpcb" | "jlc" => Some(FabProfile {
+            name: "jlcpcb_2l".to_string(),
+            layers_max: 2,
+            min_trace_nm: um(127),
+            min_clearance_nm: um(127),
+            min_drill_nm: um(300),
+            min_annular_ring_nm: um(130),
+            min_hole_to_hole_nm: um(250),
+            edge_clearance_nm: um(300),
+            silk_edge_clearance_nm: um(150),
+            silk_min_width_nm: um(150),
+            mask_expansion_nm: um(50),
+            copper_oz_x100: 100,
+            thickness_mm_x100: 160,
+            via_drill_nm: um(300),
+            via_dia_nm: um(600),
+            default_trace_nm: um(200),
+            default_power_trace_nm: um(500),
+        }),
+        "jlcpcb_4l" => Some(FabProfile {
+            name: "jlcpcb_4l".to_string(),
+            layers_max: 4,
+            min_trace_nm: um(127),
+            min_clearance_nm: um(127),
+            min_drill_nm: um(200),
+            min_annular_ring_nm: um(130),
+            min_hole_to_hole_nm: um(250),
+            edge_clearance_nm: um(300),
+            silk_edge_clearance_nm: um(150),
+            silk_min_width_nm: um(150),
+            mask_expansion_nm: um(50),
+            copper_oz_x100: 100,
+            thickness_mm_x100: 160,
+            via_drill_nm: um(300),
+            via_dia_nm: um(600),
+            default_trace_nm: um(200),
+            default_power_trace_nm: um(500),
+        }),
+        "pcbway_2l" | "pcbway" => Some(FabProfile {
+            name: "pcbway_2l".to_string(),
+            layers_max: 2,
+            min_trace_nm: um(152),
+            min_clearance_nm: um(152),
+            min_drill_nm: um(300),
+            min_annular_ring_nm: um(150),
+            min_hole_to_hole_nm: um(254),
+            edge_clearance_nm: um(300),
+            silk_edge_clearance_nm: um(150),
+            silk_min_width_nm: um(150),
+            mask_expansion_nm: um(50),
+            copper_oz_x100: 100,
+            thickness_mm_x100: 160,
+            via_drill_nm: um(300),
+            via_dia_nm: um(600),
+            default_trace_nm: um(200),
+            default_power_trace_nm: um(500),
+        }),
+        "oshpark_2l" | "oshpark" => Some(FabProfile {
+            name: "oshpark_2l".to_string(),
+            layers_max: 2,
+            min_trace_nm: um(152),
+            min_clearance_nm: um(152),
+            min_drill_nm: um(330),
+            min_annular_ring_nm: um(152),
+            min_hole_to_hole_nm: um(254),
+            edge_clearance_nm: um(381),
+            silk_edge_clearance_nm: um(152),
+            silk_min_width_nm: um(152),
+            mask_expansion_nm: um(50),
+            copper_oz_x100: 100,
+            thickness_mm_x100: 160,
+            via_drill_nm: um(330),
+            via_dia_nm: um(635),
+            default_trace_nm: um(200),
+            default_power_trace_nm: um(500),
+        }),
+        _ => None,
+    }
+}
+
+pub fn list_fab_profiles() -> Vec<FabProfile> {
+    let mut out = Vec::new();
+    for n in ["jlcpcb_2l", "jlcpcb_4l", "pcbway_2l", "oshpark_2l"] {
+        if let Some(p) = fab_profile(n) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+pub fn fab_names() -> Vec<&'static str> {
+    vec!["jlcpcb_2l", "jlcpcb_4l", "pcbway_2l", "oshpark_2l"]
+}

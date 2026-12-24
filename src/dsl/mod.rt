@@ -1,0 +1,5 @@
+//! Declarative ultra-low-token circuit DSL: lexer, AST and LL(1) parser.
+
+pub mod lexer;
+pub mod ast;
+pub mod parser;

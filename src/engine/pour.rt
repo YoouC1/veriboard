@@ -1,0 +1,290 @@
+//! Deterministic copper pour generator.
+//!
+//! A pour is a set of 0.125 mm tiles on the pour layer.  A tile is kept when
+//! it is at least `pour_clearance` from every other-net copper primitive, or
+//! when it overlaps same-net copper (pad / trace / via) and is still at least
+//! `d_min + 0.02 mm` from every other-net primitive.  Horizontal runs of kept
+//! tiles are merged into rectangles, which keeps the primitive count (and the
+//! Gerber file) small while staying exact for DRC/LVS/DFM.
+
+use crate::kernel::geom::{core_dist_sq, pt, shape_intersects, shape_radius, Shape};
+use crate::model::*;
+
+use super::layout::rebuild_copper;
+
+pub const POUR_TILE_NM: i64 = 125_000;
+
+fn tile_shape(ix: usize, iy: usize) -> Shape {
+    let c = pt(ix as i64 * POUR_TILE_NM + POUR_TILE_NM / 2, iy as i64 * POUR_TILE_NM + POUR_TILE_NM / 2);
+    Shape::Rect { c, hw: POUR_TILE_NM / 2, hh: POUR_TILE_NM / 2, r: 0 }
+}
+
+fn generate_for_net(board: &mut Board, net_idx: usize, layer: Layer, clearance: i64) {
+    let nx = (board.width / POUR_TILE_NM).max(0) as usize;
+    let ny = (board.height / POUR_TILE_NM).max(0) as usize;
+    if nx == 0 || ny == 0 {
+        return;
+    }
+    let total = nx * ny;
+    let mut blocked_clear = vec![false; total];
+    let mut blocked_dmin = vec![false; total];
+    let mut same_overlap = vec![false; total];
+    let edge = board.fab.edge_clearance_nm;
+    let dmin_margin = board.fab.min_clearance_nm + 20_000;
+    // board edge
+    let mut iy = 0usize;
+    while iy < ny {
+        let mut ix = 0usize;
+        while ix < nx {
+            let x0 = ix as i64 * POUR_TILE_NM;
+            let y0 = iy as i64 * POUR_TILE_NM;
+            let x1 = x0 + POUR_TILE_NM;
+            let y1 = y0 + POUR_TILE_NM;
+            if x0 < edge || y0 < edge || x1 > board.width - edge || y1 > board.height - edge {
+                blocked_clear[iy * nx + ix] = true;
+                blocked_dmin[iy * nx + ix] = true;
+            }
+            ix += 1;
+        }
+        iy += 1;
+    }
+    for c in &board.copper {
+        if (c.layer_mask & layer.bit()) == 0 {
+            continue;
+        }
+        let r_prim = shape_radius(&c.shape);
+        if c.net == Some(net_idx) {
+            let min_ix = (c.aabb.min_x / POUR_TILE_NM).max(0) as usize;
+            let max_ix = ((c.aabb.max_x / POUR_TILE_NM) as usize).min(nx.saturating_sub(1));
+            let min_iy = (c.aabb.min_y / POUR_TILE_NM).max(0) as usize;
+            let max_iy = ((c.aabb.max_y / POUR_TILE_NM) as usize).min(ny.saturating_sub(1));
+            let mut y = min_iy;
+            while y <= max_iy {
+                let mut x = min_ix;
+                while x <= max_ix {
+                    let t = tile_shape(x, y);
+                    if shape_intersects(&t, &c.shape) {
+                        same_overlap[y * nx + x] = true;
+                    }
+                    x += 1;
+                }
+                y += 1;
+            }
+            continue;
+        }
+        // other-net copper: mark clearance-blocked and dmin-blocked tiles
+        let thr_c = clearance + r_prim;
+        let thr_c2 = thr_c as i128 * thr_c as i128;
+        let thr_d = dmin_margin + r_prim;
+        let thr_d2 = thr_d as i128 * thr_d as i128;
+        let min_ix = ((c.aabb.min_x - thr_c) / POUR_TILE_NM).max(0) as usize;
+        let max_ix = (((c.aabb.max_x + thr_c) / POUR_TILE_NM) as usize).min(nx.saturating_sub(1));
+        let min_iy = ((c.aabb.min_y - thr_c) / POUR_TILE_NM).max(0) as usize;
+        let max_iy = (((c.aabb.max_y + thr_c) / POUR_TILE_NM) as usize).min(ny.saturating_sub(1));
+        let mut y = min_iy;
+        while y <= max_iy {
+            let mut x = min_ix;
+            while x <= max_ix {
+                let t = tile_shape(x, y);
+                let d2 = core_dist_sq(&t, &c.shape);
+                if d2 < thr_c2 {
+                    blocked_clear[y * nx + x] = true;
+                }
+                if d2 < thr_d2 {
+                    blocked_dmin[y * nx + x] = true;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+    // thermal spokes: connect same-net pad islands to the main pour through
+    // clearance-blocked but dmin-safe tiles (bounded BFS from the main pour)
+    let mut keep0 = vec![false; total];
+    let mut i = 0usize;
+    while i < total {
+        keep0[i] = !blocked_clear[i] || (same_overlap[i] && !blocked_dmin[i]);
+        i += 1;
+    }
+    let mut spoke = vec![false; total];
+    let mut visited = vec![false; total];
+    let mut parent = vec![usize::MAX; total];
+    let mut depth = vec![0u32; total];
+    let mut queue: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < total {
+        if keep0[i] && !blocked_clear[i] {
+            visited[i] = true;
+            queue.push(i);
+        }
+        i += 1;
+    }
+    let mut qi = 0usize;
+    while qi < queue.len() {
+        let cur = queue[qi];
+        qi += 1;
+        let cx = cur % nx;
+        let cy = cur / nx;
+        let mut dir = 0usize;
+        while dir < 4 {
+            let dx: i64 = if dir == 0 { -1 } else if dir == 1 { 1 } else { 0 };
+            let dy: i64 = if dir == 2 { -1 } else if dir == 3 { 1 } else { 0 };
+            let nx2 = cx as i64 + dx;
+            let ny2 = cy as i64 + dy;
+            if nx2 >= 0 && ny2 >= 0 && nx2 < nx as i64 && ny2 < ny as i64 {
+                let ni = ny2 as usize * nx + nx2 as usize;
+                if keep0[ni] && blocked_clear[ni] && same_overlap[ni] && !blocked_dmin[ni] {
+                    // reached a same-net pad island: mark the path as a spoke
+                    let mut t = cur;
+                    while t != usize::MAX {
+                        if !keep0[t] {
+                            spoke[t] = true;
+                        }
+                        t = parent[t];
+                    }
+                } else if !visited[ni] && !keep0[ni] && blocked_clear[ni] && !blocked_dmin[ni] && depth[cur] < 16 {
+                    visited[ni] = true;
+                    parent[ni] = cur;
+                    depth[ni] = depth[cur] + 1;
+                    queue.push(ni);
+                }
+            }
+            dir += 1;
+        }
+    }
+    // merge horizontal runs
+    let mut rects: Vec<PourRect> = Vec::new();
+    let mut y = 0usize;
+    while y < ny {
+        let mut x = 0usize;
+        while x < nx {
+            let idx = y * nx + x;
+            let keep = keep0[idx] || spoke[idx];
+            if !keep {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < nx {
+                let i2 = y * nx + x;
+                let k2 = keep0[i2] || spoke[i2];
+                if !k2 {
+                    break;
+                }
+                x += 1;
+            }
+            rects.push(PourRect {
+                net: net_idx,
+                layer,
+                min: pt(start as i64 * POUR_TILE_NM, y as i64 * POUR_TILE_NM),
+                max: pt(x as i64 * POUR_TILE_NM, (y as i64 + 1) * POUR_TILE_NM),
+            });
+        }
+        y += 1;
+    }
+    board.pours.extend(rects);
+}
+
+pub fn generate_pours(board: &mut Board) {
+    let mut nets: Vec<(usize, Layer, i64)> = Vec::new();
+    for (i, n) in board.nets.iter().enumerate() {
+        if let Some(l) = n.pour_layer {
+            let cl = n.pour_clearance_nm.max(board.fab.min_clearance_nm + 20_000);
+            nets.push((i, l, cl));
+        }
+    }
+    for (ni, layer, cl) in nets {
+        generate_for_net(board, ni, layer, cl);
+        rebuild_copper(board);
+    }
+}
+
+/// Conservative minimum cross-section width of a net's pour on a layer:
+/// the minimum, over all vertical and horizontal tile-grid cut lines between
+/// the net's pads, of the total copper length crossing that line.
+pub fn pour_min_cut_width(board: &Board, net_idx: usize, layer: Layer) -> i64 {
+    let rects: Vec<&PourRect> = board.pours.iter().filter(|p| p.net == net_idx && p.layer == layer).collect();
+    if rects.is_empty() {
+        return 0;
+    }
+    // extents of the net's pads on this layer
+    let mut min_x = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut min_y = i64::MAX;
+    let mut max_y = i64::MIN;
+    let mut found = false;
+    for p in &board.pads {
+        if p.net == Some(net_idx) && (p.layer_mask & layer.bit()) != 0 {
+            let b = crate::kernel::geom::shape_aabb(&p.shape);
+            if b.min_x < min_x {
+                min_x = b.min_x;
+            }
+            if b.max_x > max_x {
+                max_x = b.max_x;
+            }
+            if b.min_y < min_y {
+                min_y = b.min_y;
+            }
+            if b.max_y > max_y {
+                max_y = b.max_y;
+            }
+            found = true;
+        }
+    }
+    if !found {
+        for r in &rects {
+            if r.min.x < min_x {
+                min_x = r.min.x;
+            }
+            if r.max.x > max_x {
+                max_x = r.max.x;
+            }
+            if r.min.y < min_y {
+                min_y = r.min.y;
+            }
+            if r.max.y > max_y {
+                max_y = r.max.y;
+            }
+        }
+    }
+    let mut best = i64::MAX;
+    // vertical cuts at tile boundaries strictly inside the pad x-range
+    let k0 = (min_x / POUR_TILE_NM) + 1;
+    let k1 = max_x / POUR_TILE_NM;
+    let mut k = k0;
+    while k <= k1 {
+        let x = k * POUR_TILE_NM;
+        let mut sum = 0i64;
+        for r in &rects {
+            if r.min.x <= x && r.max.x > x {
+                sum += r.max.y - r.min.y;
+            }
+        }
+        if sum < best {
+            best = sum;
+        }
+        k += 1;
+    }
+    // horizontal cuts
+    let k0 = (min_y / POUR_TILE_NM) + 1;
+    let k1 = max_y / POUR_TILE_NM;
+    let mut k = k0;
+    while k <= k1 {
+        let y = k * POUR_TILE_NM;
+        let mut sum = 0i64;
+        for r in &rects {
+            if r.min.y <= y && r.max.y > y {
+                sum += r.max.x - r.min.x;
+            }
+        }
+        if sum < best {
+            best = sum;
+        }
+        k += 1;
+    }
+    if best == i64::MAX {
+        0
+    } else {
+        best
+    }
+}

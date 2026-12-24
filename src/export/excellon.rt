@@ -1,0 +1,84 @@
+//! Excellon 2 drill file writer (PTH and NPTH tool tables + hits).
+
+use crate::kernel::geom::Point;
+use crate::model::*;
+
+fn mm3(nm: i64) -> String {
+    format_mm(nm)
+}
+
+fn build(tools: &[(i64, Vec<Point>)]) -> String {
+    let mut out = String::new();
+    out.push_str("M48\n");
+    out.push_str("; VeriBoard Excellon 2 drill file\n");
+    out.push_str(";FILE_FORMAT=3:3\n");
+    out.push_str("METRIC,TZ\n");
+    let mut sorted: Vec<(i64, Vec<Point>)> = tools.to_vec();
+    sort_by(&mut sorted, |a, b| a.0.cmp(&b.0));
+    let mut i = 0usize;
+    while i < sorted.len() {
+        out.push_str(&format!("T{}C{}\n", i + 1, mm3(sorted[i].0)));
+        i += 1;
+    }
+    out.push_str("%\n");
+    out.push_str("G90\n");
+    out.push_str("G05\n");
+    i = 0;
+    while i < sorted.len() {
+        out.push_str(&format!("T{}\n", i + 1));
+        for p in &sorted[i].1 {
+            out.push_str(&format!("X{}Y{}\n", mm3(p.x), mm3(p.y)));
+        }
+        i += 1;
+    }
+    out.push_str("T0\n");
+    out.push_str("M30\n");
+    out
+}
+
+fn group_hits(hits: &[(i64, Point)]) -> Vec<(i64, Vec<Point>)> {
+    let mut tools: Vec<(i64, Vec<Point>)> = Vec::new();
+    for (d, p) in hits {
+        let mut found = false;
+        for t in tools.iter_mut() {
+            if t.0 == *d {
+                t.1.push(*p);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            tools.push((*d, vec![*p]));
+        }
+    }
+    for t in tools.iter_mut() {
+        sort_by(&mut t.1, |a, b| a.x.cmp(&b.x).then(a.y.cmp(&b.y)));
+    }
+    tools
+}
+
+pub fn excellon_files(board: &Board) -> Vec<(String, String)> {
+    let mut pth: Vec<(i64, Point)> = Vec::new();
+    for p in &board.pads {
+        if p.drill > 0 {
+            let c = match &p.shape {
+                crate::kernel::geom::Shape::Circle { c, .. } => *c,
+                crate::kernel::geom::Shape::Rect { c, .. } => *c,
+                crate::kernel::geom::Shape::Capsule { a, b, .. } => crate::kernel::geom::pt((a.x + b.x) / 2, (a.y + b.y) / 2),
+                crate::kernel::geom::Shape::Poly { pts } => pts.first().copied().unwrap_or(crate::kernel::geom::pt(0, 0)),
+            };
+            pth.push((p.drill, c));
+        }
+    }
+    for v in &board.vias {
+        pth.push((v.drill, v.at));
+    }
+    let mut npth: Vec<(i64, Point)> = Vec::new();
+    for h in &board.holes {
+        npth.push((h.drill, h.at));
+    }
+    vec![
+        ("PTH.drl".to_string(), build(&group_hits(&pth))),
+        ("NPTH.drl".to_string(), build(&group_hits(&npth))),
+    ]
+}

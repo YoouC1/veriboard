@@ -1,0 +1,503 @@
+//! Minimal deterministic JSON writer + parser (zero dependencies).
+//! Used for `--json` diagnostics, proof certificates, variants and the MCP server.
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    pub fn s(v: &str) -> Json {
+        Json::Str(v.to_string())
+    }
+    pub fn n(v: f64) -> Json {
+        Json::Num(v)
+    }
+    pub fn i(v: i64) -> Json {
+        Json::Num(v as f64)
+    }
+    pub fn b(v: bool) -> Json {
+        Json::Bool(v)
+    }
+    pub fn arr(v: Vec<Json>) -> Json {
+        Json::Arr(v)
+    }
+    pub fn obj(v: Vec<(&str, Json)>) -> Json {
+        Json::Obj(v.into_iter().map(|(k, val)| (k.to_string(), val)).collect())
+    }
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(items) => {
+                for (k, v) in items {
+                    if k == key {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Num(n) => Some(*n as i64),
+            _ => None,
+        }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+    pub fn as_arr(&self) -> Option<&Vec<Json>> {
+        match self {
+            Json::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+    pub fn as_obj(&self) -> Option<&Vec<(String, Json)>> {
+        match self {
+            Json::Obj(o) => Some(o),
+            _ => None,
+        }
+    }
+    pub fn str_or(&self, key: &str, default: &str) -> String {
+        match self.get(key).and_then(|v| v.as_str()) {
+            Some(s) => s.to_string(),
+            None => default.to_string(),
+        }
+    }
+    pub fn i64_or(&self, key: &str, default: i64) -> i64 {
+        match self.get(key).and_then(|v| v.as_i64()) {
+            Some(v) => v,
+            None => default,
+        }
+    }
+    pub fn bool_or(&self, key: &str, default: bool) -> bool {
+        match self.get(key).and_then(|v| v.as_bool()) {
+            Some(v) => v,
+            None => default,
+        }
+    }
+}
+
+pub fn escape_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn write_num(n: f64, out: &mut String) {
+    if !n.is_finite() {
+        out.push_str("null");
+        return;
+    }
+    if n == (n as i64) as f64 && n.abs() < 9.0e15 {
+        out.push_str(&format!("{}", n as i64));
+    } else {
+        let s = format!("{}", n);
+        out.push_str(&s);
+    }
+}
+
+pub fn write_json(j: &Json, out: &mut String) {
+    match j {
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::Num(n) => write_num(*n, out),
+        Json::Str(s) => escape_str(s, out),
+        Json::Arr(a) => {
+            out.push('[');
+            let mut i = 0usize;
+            while i < a.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json(&a[i], out);
+                i += 1;
+            }
+            out.push(']');
+        }
+        Json::Obj(o) => {
+            out.push('{');
+            let mut i = 0usize;
+            while i < o.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                escape_str(&o[i].0, out);
+                out.push(':');
+                write_json(&o[i].1, out);
+                i += 1;
+            }
+            out.push('}');
+        }
+    }
+}
+
+pub fn to_string(j: &Json) -> String {
+    let mut out = String::new();
+    write_json(j, &mut out);
+    out
+}
+
+pub fn to_string_pretty(j: &Json) -> String {
+    let mut out = String::new();
+    write_pretty(j, &mut out, 0);
+    out
+}
+
+fn write_pretty(j: &Json, out: &mut String, indent: usize) {
+    match j {
+        Json::Arr(a) => {
+            if a.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            let mut i = 0usize;
+            while i < a.len() {
+                push_indent(out, indent + 2);
+                write_pretty(&a[i], out, indent + 2);
+                if i + 1 < a.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+                i += 1;
+            }
+            push_indent(out, indent);
+            out.push(']');
+        }
+        Json::Obj(o) => {
+            if o.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            let mut i = 0usize;
+            while i < o.len() {
+                push_indent(out, indent + 2);
+                escape_str(&o[i].0, out);
+                out.push_str(": ");
+                write_pretty(&o[i].1, out, indent + 2);
+                if i + 1 < o.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+                i += 1;
+            }
+            push_indent(out, indent);
+            out.push('}');
+        }
+        _ => write_json(j, out),
+    }
+}
+
+fn push_indent(out: &mut String, n: usize) {
+    let mut i = 0usize;
+    while i < n {
+        out.push(' ');
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            let c = self.bytes[self.pos];
+            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+    fn parse_value(&mut self) -> Result<Json, String> {
+        self.skip_ws();
+        if self.depth > 64 {
+            return Err("json: nesting too deep".to_string());
+        }
+        let c = match self.peek() {
+            Some(c) => c,
+            None => return Err("json: unexpected end".to_string()),
+        };
+        match c {
+            b'{' => self.parse_obj(),
+            b'[' => self.parse_arr(),
+            b'"' => self.parse_str().map(Json::Str),
+            b't' => {
+                self.expect_lit("true")?;
+                Ok(Json::Bool(true))
+            }
+            b'f' => {
+                self.expect_lit("false")?;
+                Ok(Json::Bool(false))
+            }
+            b'n' => {
+                self.expect_lit("null")?;
+                Ok(Json::Null)
+            }
+            b'-' | b'0'..=b'9' => self.parse_num(),
+            _ => Err(format!("json: unexpected byte {}", c)),
+        }
+    }
+    fn expect_lit(&mut self, lit: &str) -> Result<(), String> {
+        let b = lit.as_bytes();
+        if self.pos + b.len() <= self.bytes.len() && &self.bytes[self.pos..self.pos + b.len()] == b {
+            self.pos += b.len();
+            Ok(())
+        } else {
+            Err(format!("json: expected {}", lit))
+        }
+    }
+    fn parse_obj(&mut self) -> Result<Json, String> {
+        self.pos += 1;
+        self.depth += 1;
+        let mut items: Vec<(String, Json)> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(Json::Obj(items));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err("json: expected object key".to_string());
+            }
+            let key = self.parse_str()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("json: expected ':'".to_string());
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            items.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("json: expected ',' or '}'".to_string()),
+            }
+        }
+        self.depth -= 1;
+        Ok(Json::Obj(items))
+    }
+    fn parse_arr(&mut self) -> Result<Json, String> {
+        self.pos += 1;
+        self.depth += 1;
+        let mut items: Vec<Json> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(Json::Arr(items));
+        }
+        loop {
+            let val = self.parse_value()?;
+            items.push(val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("json: expected ',' or ']'".to_string()),
+            }
+        }
+        self.depth -= 1;
+        Ok(Json::Arr(items))
+    }
+    fn parse_str(&mut self) -> Result<String, String> {
+        self.pos += 1; // opening quote
+        let mut out = String::new();
+        loop {
+            let c = match self.peek() {
+                Some(c) => c,
+                None => return Err("json: unterminated string".to_string()),
+            };
+            self.pos += 1;
+            match c {
+                b'"' => break,
+                b'\\' => {
+                    let e = match self.peek() {
+                        Some(e) => e,
+                        None => return Err("json: bad escape".to_string()),
+                    };
+                    self.pos += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{08}'),
+                        b'f' => out.push('\u{0c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let mut code: u32 = 0;
+                            let mut k = 0;
+                            while k < 4 {
+                                let h = match self.peek() {
+                                    Some(h) => h,
+                                    None => return Err("json: bad \\u escape".to_string()),
+                                };
+                                self.pos += 1;
+                                let d = match h {
+                                    b'0'..=b'9' => (h - b'0') as u32,
+                                    b'a'..=b'f' => (h - b'a' + 10) as u32,
+                                    b'A'..=b'F' => (h - b'A' + 10) as u32,
+                                    _ => return Err("json: bad hex".to_string()),
+                                };
+                                code = code * 16 + d;
+                                k += 1;
+                            }
+                            match char::from_u32(code) {
+                                Some(ch) => out.push(ch),
+                                None => out.push('\u{fffd}'),
+                            }
+                        }
+                        _ => return Err("json: unknown escape".to_string()),
+                    }
+                }
+                _ => {
+                    // copy UTF-8 bytes verbatim
+                    let start = self.pos - 1;
+                    let len = utf8_len(c);
+                    let end = (start + len).min(self.bytes.len());
+                    match std::str::from_utf8(&self.bytes[start..end]) {
+                        Ok(s) => out.push_str(s),
+                        Err(_) => out.push('\u{fffd}'),
+                    }
+                    self.pos = end;
+                }
+            }
+        }
+        Ok(out)
+    }
+    fn parse_num(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if let Some(c) = self.peek() {
+            if c == b'e' || c == b'E' {
+                self.pos += 1;
+                if let Some(s) = self.peek() {
+                    if s == b'+' || s == b'-' {
+                        self.pos += 1;
+                    }
+                }
+                while let Some(d) = self.peek() {
+                    if d.is_ascii_digit() {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let text = match std::str::from_utf8(&self.bytes[start..self.pos]) {
+            Ok(t) => t,
+            Err(_) => return Err("json: bad number".to_string()),
+        };
+        match text.parse::<f64>() {
+            Ok(v) => Ok(Json::Num(v)),
+            Err(_) => Err(format!("json: bad number '{}'", text)),
+        }
+    }
+}
+
+fn utf8_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b >> 5 == 0b110 {
+        2
+    } else if b >> 4 == 0b1110 {
+        3
+    } else if b >> 3 == 0b11110 {
+        4
+    } else {
+        1
+    }
+}
+
+pub fn parse(s: &str) -> Result<Json, String> {
+    let mut p = Parser { bytes: s.as_bytes(), pos: 0, depth: 0 };
+    let v = p.parse_value()?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err("json: trailing characters".to_string());
+    }
+    Ok(v)
+}

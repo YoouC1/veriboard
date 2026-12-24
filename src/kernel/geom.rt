@@ -1,0 +1,748 @@
+//! Exact planar geometry over the integer nanometre grid.
+//!
+//! Every copper primitive is a *rounded core*: a point (circle), a segment
+//! (capsule / oval / trace), an axis-aligned rectangle (rect / roundrect) or a
+//! simple polygon (pour), Minkowski-summed with a disk of radius `r`.
+//! The distance between two primitives is `max(0, dist(core_a, core_b) - r_a - r_b)`,
+//! so clearance checks reduce to exact integer squared-distance predicates:
+//! `dist < d_min  <=>  core_dist_sq < (d_min + r_a + r_b)^2`.
+//! No square roots, no floating point, no epsilon.
+
+use super::grid::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct Point {
+    pub x: i64,
+    pub y: i64,
+}
+
+#[inline]
+pub fn pt(x: i64, y: i64) -> Point {
+    Point { x, y }
+}
+
+#[inline]
+pub fn dist_sq(a: Point, b: Point) -> i128
+    requires { coord_ok(a.x) && coord_ok(a.y) && coord_ok(b.x) && coord_ok(b.y) }
+    ensures { result >= 0 }
+{
+    let dx = (a.x - b.x) as i128;
+    let dy = (a.y - b.y) as i128;
+    dx * dx + dy * dy
+}
+
+#[inline]
+pub fn orient(a: Point, b: Point, c: Point) -> i128
+    requires { coord_ok(a.x) && coord_ok(a.y) && coord_ok(b.x) && coord_ok(b.y) && coord_ok(c.x) && coord_ok(c.y) }
+    ensures { result == (b.x - a.x) as i128 * (c.y - a.y) as i128 - (b.y - a.y) as i128 * (c.x - a.x) as i128 }
+{
+    (b.x - a.x) as i128 * (c.y - a.y) as i128 - (b.y - a.y) as i128 * (c.x - a.x) as i128
+}
+
+/// Floor of the squared distance from point `p` to segment `a-b`.
+pub fn point_seg_dist_sq(p: Point, a: Point, b: Point) -> i128
+    requires { coord_ok(p.x) && coord_ok(p.y) && coord_ok(a.x) && coord_ok(a.y) && coord_ok(b.x) && coord_ok(b.y) }
+    ensures { result >= 0 }
+    ensures { result <= dist_sq(p, a) && result <= dist_sq(p, b) }
+{
+    let abx = (b.x - a.x) as i128;
+    let aby = (b.y - a.y) as i128;
+    let apx = (p.x - a.x) as i128;
+    let apy = (p.y - a.y) as i128;
+    let len2 = abx * abx + aby * aby;
+    if len2 == 0 {
+        return apx * apx + apy * apy;
+    }
+    let dot = apx * abx + apy * aby;
+    if dot <= 0 {
+        return apx * apx + apy * apy;
+    }
+    if dot >= len2 {
+        let bpx = (p.x - b.x) as i128;
+        let bpy = (p.y - b.y) as i128;
+        return bpx * bpx + bpy * bpy;
+    }
+    let cr = abx * apy - aby * apx;
+    (cr * cr) / len2
+}
+
+#[inline]
+pub fn on_segment(a: Point, b: Point, p: Point) -> bool
+    requires { coord_ok(a.x) && coord_ok(a.y) && coord_ok(b.x) && coord_ok(b.y) && coord_ok(p.x) && coord_ok(p.y) }
+{
+    p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x) && p.y >= a.y.min(b.y) && p.y <= a.y.max(b.y)
+}
+
+/// Exact closed-segment intersection test (touching counts).
+pub fn segments_intersect(a: Point, b: Point, c: Point, d: Point) -> bool
+    requires { coord_ok(a.x) && coord_ok(a.y) && coord_ok(b.x) && coord_ok(b.y) && coord_ok(c.x) && coord_ok(c.y) && coord_ok(d.x) && coord_ok(d.y) }
+    ensures { result == segments_intersect(c, d, a, b) }
+{
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    if ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)) {
+        return true;
+    }
+    if o1 == 0 && on_segment(a, b, c) {
+        return true;
+    }
+    if o2 == 0 && on_segment(a, b, d) {
+        return true;
+    }
+    if o3 == 0 && on_segment(c, d, a) {
+        return true;
+    }
+    if o4 == 0 && on_segment(c, d, b) {
+        return true;
+    }
+    false
+}
+
+/// Floor of the squared distance between segments `a-b` and `c-d` (0 if they intersect).
+pub fn seg_seg_dist_sq(a: Point, b: Point, c: Point, d: Point) -> i128
+    requires { coord_ok(a.x) && coord_ok(a.y) && coord_ok(b.x) && coord_ok(b.y) && coord_ok(c.x) && coord_ok(c.y) && coord_ok(d.x) && coord_ok(d.y) }
+    ensures { result >= 0 }
+    ensures { result == seg_seg_dist_sq(c, d, a, b) }
+{
+    if segments_intersect(a, b, c, d) {
+        return 0;
+    }
+    let mut best = point_seg_dist_sq(a, c, d);
+    let d1 = point_seg_dist_sq(b, c, d);
+    if d1 < best {
+        best = d1;
+    }
+    let d2 = point_seg_dist_sq(c, a, b);
+    if d2 < best {
+        best = d2;
+    }
+    let d3 = point_seg_dist_sq(d, a, b);
+    if d3 < best {
+        best = d3;
+    }
+    best
+}
+
+/// Even-odd point-in-polygon test with exact integer arithmetic; boundary counts as inside.
+pub fn point_in_poly(p: Point, poly: &[Point]) -> bool
+    requires { coord_ok(p.x) && coord_ok(p.y) }
+{
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if orient(a, b, p) == 0 && on_segment(a, b, p) {
+            return true;
+        }
+        i += 1;
+    }
+    let mut inside = false;
+    i = 0;
+    while i < n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if (a.y > p.y) != (b.y > p.y) {
+            let lhs = (p.x - a.x) as i128 * (b.y - a.y) as i128;
+            let rhs = (p.y - a.y) as i128 * (b.x - a.x) as i128;
+            if b.y > a.y {
+                if lhs < rhs {
+                    inside = !inside;
+                }
+            } else if lhs > rhs {
+                inside = !inside;
+            }
+        }
+        i += 1;
+    }
+    inside
+}
+
+pub fn point_poly_dist_sq(p: Point, poly: &[Point]) -> i128
+    requires { coord_ok(p.x) && coord_ok(p.y) }
+    ensures { result >= 0 }
+{
+    let n = poly.len();
+    if n == 0 {
+        return i128::MAX / 4;
+    }
+    if n == 1 {
+        return dist_sq(p, poly[0]);
+    }
+    if n == 2 {
+        return point_seg_dist_sq(p, poly[0], poly[1]);
+    }
+    if point_in_poly(p, poly) {
+        return 0;
+    }
+    let mut best = i128::MAX / 4;
+    let mut i = 0usize;
+    while i < n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let d = point_seg_dist_sq(p, a, b);
+        if d < best {
+            best = d;
+        }
+        i += 1;
+    }
+    best
+}
+
+pub fn seg_poly_dist_sq(a: Point, b: Point, poly: &[Point]) -> i128
+    requires { coord_ok(a.x) && coord_ok(a.y) && coord_ok(b.x) && coord_ok(b.y) }
+    ensures { result >= 0 }
+{
+    let n = poly.len();
+    if n == 0 {
+        return i128::MAX / 4;
+    }
+    if n == 1 {
+        return point_seg_dist_sq(poly[0], a, b);
+    }
+    if n == 2 {
+        return seg_seg_dist_sq(a, b, poly[0], poly[1]);
+    }
+    if point_in_poly(a, poly) || point_in_poly(b, poly) {
+        return 0;
+    }
+    let mut best = i128::MAX / 4;
+    let mut i = 0usize;
+    while i < n {
+        let c = poly[i];
+        let d = poly[(i + 1) % n];
+        if segments_intersect(a, b, c, d) {
+            return 0;
+        }
+        let dd = seg_seg_dist_sq(a, b, c, d);
+        if dd < best {
+            best = dd;
+        }
+        i += 1;
+    }
+    best
+}
+
+pub fn poly_poly_dist_sq(p: &[Point], q: &[Point]) -> i128
+    ensures { result >= 0 }
+    ensures { result == poly_poly_dist_sq(q, p) }
+{
+    let np = p.len();
+    let nq = q.len();
+    if np == 0 || nq == 0 {
+        return i128::MAX / 4;
+    }
+    if np == 1 {
+        return point_poly_dist_sq(p[0], q);
+    }
+    if np == 2 {
+        return seg_poly_dist_sq(p[0], p[1], q);
+    }
+    if nq == 1 {
+        return point_poly_dist_sq(q[0], p);
+    }
+    if nq == 2 {
+        return seg_poly_dist_sq(q[0], q[1], p);
+    }
+    if point_in_poly(p[0], q) || point_in_poly(q[0], p) {
+        return 0;
+    }
+    let mut best = i128::MAX / 4;
+    let mut i = 0usize;
+    while i < np {
+        let a = p[i];
+        let b = p[(i + 1) % np];
+        let mut j = 0usize;
+        while j < nq {
+            let c = q[j];
+            let d = q[(j + 1) % nq];
+            if segments_intersect(a, b, c, d) {
+                return 0;
+            }
+            let dd = seg_seg_dist_sq(a, b, c, d);
+            if dd < best {
+                best = dd;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    best
+}
+
+pub fn point_rect_dist_sq(p: Point, c: Point, hw: i64, hh: i64) -> i128
+    requires { coord_ok(p.x) && coord_ok(p.y) && coord_ok(c.x) && coord_ok(c.y) && hw >= 0 && hh >= 0 }
+    ensures { result >= 0 }
+{
+    let dx = abs_i64(p.x - c.x) as i128 - hw as i128;
+    let dy = abs_i64(p.y - c.y) as i128 - hh as i128;
+    let ex = if dx > 0 { dx } else { 0 };
+    let ey = if dy > 0 { dy } else { 0 };
+    ex * ex + ey * ey
+}
+
+pub fn rect_corners(c: Point, hw: i64, hh: i64) -> [Point; 4]
+    requires { coord_ok(c.x) && coord_ok(c.y) && hw >= 0 && hh >= 0 }
+{
+    [
+        Point { x: c.x - hw, y: c.y - hh },
+        Point { x: c.x + hw, y: c.y - hh },
+        Point { x: c.x + hw, y: c.y + hh },
+        Point { x: c.x - hw, y: c.y + hh },
+    ]
+}
+
+pub fn seg_rect_dist_sq(a: Point, b: Point, c: Point, hw: i64, hh: i64) -> i128
+    requires { coord_ok(a.x) && coord_ok(a.y) && coord_ok(b.x) && coord_ok(b.y) && coord_ok(c.x) && coord_ok(c.y) && hw >= 0 && hh >= 0 }
+    ensures { result >= 0 }
+{
+    let r = rect_corners(c, hw, hh);
+    seg_poly_dist_sq(a, b, &r)
+}
+
+pub fn rect_rect_dist_sq(c1: Point, hw1: i64, hh1: i64, c2: Point, hw2: i64, hh2: i64) -> i128
+    requires { coord_ok(c1.x) && coord_ok(c1.y) && coord_ok(c2.x) && coord_ok(c2.y) && hw1 >= 0 && hh1 >= 0 && hw2 >= 0 && hh2 >= 0 }
+    ensures { result >= 0 }
+    ensures { result == rect_rect_dist_sq(c2, hw2, hh2, c1, hw1, hh1) }
+{
+    let dx = abs_i64(c1.x - c2.x) as i128 - hw1 as i128 - hw2 as i128;
+    let dy = abs_i64(c1.y - c2.y) as i128 - hh1 as i128 - hh2 as i128;
+    let ex = if dx > 0 { dx } else { 0 };
+    let ey = if dy > 0 { dy } else { 0 };
+    ex * ex + ey * ey
+}
+
+/// A copper primitive: a core (point / segment / axis-aligned rect / simple
+/// polygon) Minkowski-summed with a disk of radius `r`.
+#[derive(Clone, Debug)]
+pub enum Shape {
+    Circle { c: Point, r: i64 },
+    Capsule { a: Point, b: Point, r: i64 },
+    Rect { c: Point, hw: i64, hh: i64, r: i64 },
+    Poly { pts: Vec<Point> },
+}
+
+#[inline]
+pub fn shape_radius(s: &Shape) -> i64 {
+    match s {
+        Shape::Circle { r, .. } => *r,
+        Shape::Capsule { r, .. } => *r,
+        Shape::Rect { r, .. } => *r,
+        Shape::Poly { .. } => 0,
+    }
+}
+
+/// Exact floor of the squared distance between the two *cores*.
+pub fn core_dist_sq(a: &Shape, b: &Shape) -> i128
+    ensures { result >= 0 }
+    ensures { result == core_dist_sq(b, a) }
+{
+    match (a, b) {
+        (Shape::Circle { c: p, .. }, Shape::Circle { c: q, .. }) => dist_sq(*p, *q),
+        (Shape::Circle { c: p, .. }, Shape::Capsule { a: q1, b: q2, .. }) => point_seg_dist_sq(*p, *q1, *q2),
+        (Shape::Capsule { a: p1, b: p2, .. }, Shape::Circle { c: q, .. }) => point_seg_dist_sq(*q, *p1, *p2),
+        (Shape::Capsule { a: p1, b: p2, .. }, Shape::Capsule { a: q1, b: q2, .. }) => seg_seg_dist_sq(*p1, *p2, *q1, *q2),
+        (Shape::Circle { c: p, .. }, Shape::Rect { c: q, hw, hh, .. }) => point_rect_dist_sq(*p, *q, *hw, *hh),
+        (Shape::Rect { c: q, hw, hh, .. }, Shape::Circle { c: p, .. }) => point_rect_dist_sq(*p, *q, *hw, *hh),
+        (Shape::Capsule { a: p1, b: p2, .. }, Shape::Rect { c: q, hw, hh, .. }) => seg_rect_dist_sq(*p1, *p2, *q, *hw, *hh),
+        (Shape::Rect { c: q, hw, hh, .. }, Shape::Capsule { a: p1, b: p2, .. }) => seg_rect_dist_sq(*p1, *p2, *q, *hw, *hh),
+        (Shape::Rect { c: c1, hw: hw1, hh: hh1, .. }, Shape::Rect { c: c2, hw: hw2, hh: hh2, .. }) => {
+            rect_rect_dist_sq(*c1, *hw1, *hh1, *c2, *hw2, *hh2)
+        }
+        (Shape::Poly { pts: p }, Shape::Poly { pts: q }) => poly_poly_dist_sq(p, q),
+        (Shape::Poly { pts: p }, Shape::Circle { c: q, .. }) => point_poly_dist_sq(*q, p),
+        (Shape::Circle { c: q, .. }, Shape::Poly { pts: p }) => point_poly_dist_sq(*q, p),
+        (Shape::Poly { pts: p }, Shape::Capsule { a: q1, b: q2, .. }) => seg_poly_dist_sq(*q1, *q2, p),
+        (Shape::Capsule { a: q1, b: q2, .. }, Shape::Poly { pts: p }) => seg_poly_dist_sq(*q1, *q2, p),
+        (Shape::Poly { pts: p }, Shape::Rect { c: q, hw, hh, .. }) => {
+            let r = rect_corners(*q, *hw, *hh);
+            poly_poly_dist_sq(p, &r)
+        }
+        (Shape::Rect { c: q, hw, hh, .. }, Shape::Poly { pts: p }) => {
+            let r = rect_corners(*q, *hw, *hh);
+            poly_poly_dist_sq(p, &r)
+        }
+    }
+}
+
+/// Theorem 1 predicate: true iff the exact distance between `a` and `b` is at
+/// least `d_min`.  `core_dist_sq >= (d_min + r_a + r_b)^2` is exact because
+/// `d_min + r_a + r_b` is an integer nanometre value.
+pub fn shape_clearance_ok(a: &Shape, b: &Shape, d_min: i64) -> bool
+    requires { d_min >= 0 }
+    ensures { result == (shape_actual_dist_nm(a, b) >= d_min) }
+{
+    let r = d_min as i128 + shape_radius(a) as i128 + shape_radius(b) as i128;
+    if r <= 0 {
+        return true;
+    }
+    core_dist_sq(a, b) >= r * r
+}
+
+/// Floor of the exact Euclidean distance between two shapes, in nm (0 if touching/overlapping).
+pub fn shape_actual_dist_nm(a: &Shape, b: &Shape) -> i64
+    ensures { result >= 0 }
+{
+    let d2 = core_dist_sq(a, b);
+    if d2 <= 0 {
+        return 0;
+    }
+    let d = isqrt_i128(d2);
+    let r = shape_radius(a).saturating_add(shape_radius(b));
+    if d > r {
+        d - r
+    } else {
+        0
+    }
+}
+
+/// True iff the two shapes touch or overlap (used for copper connectivity).
+pub fn shape_intersects(a: &Shape, b: &Shape) -> bool
+    ensures { result == shape_intersects(b, a) }
+{
+    let r = shape_radius(a) as i128 + shape_radius(b) as i128;
+    core_dist_sq(a, b) <= r * r
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aabb {
+    pub min_x: i64,
+    pub min_y: i64,
+    pub max_x: i64,
+    pub max_y: i64,
+}
+
+pub fn shape_aabb(s: &Shape) -> Aabb
+    ensures { result.min_x <= result.max_x && result.min_y <= result.max_y }
+{
+    match s {
+        Shape::Circle { c, r } => Aabb { min_x: c.x - r, min_y: c.y - r, max_x: c.x + r, max_y: c.y + r },
+        Shape::Capsule { a, b, r } => Aabb {
+            min_x: a.x.min(b.x) - r,
+            min_y: a.y.min(b.y) - r,
+            max_x: a.x.max(b.x) + r,
+            max_y: a.y.max(b.y) + r,
+        },
+        Shape::Rect { c, hw, hh, r } => Aabb {
+            min_x: c.x - hw - r,
+            min_y: c.y - hh - r,
+            max_x: c.x + hw + r,
+            max_y: c.y + hh + r,
+        },
+        Shape::Poly { pts } => {
+            if pts.is_empty() {
+                return Aabb { min_x: 0, min_y: 0, max_x: 0, max_y: 0 };
+            }
+            let mut min_x = pts[0].x;
+            let mut max_x = pts[0].x;
+            let mut min_y = pts[0].y;
+            let mut max_y = pts[0].y;
+            let mut i = 1usize;
+            while i < pts.len() {
+                let p = pts[i];
+                if p.x < min_x {
+                    min_x = p.x;
+                }
+                if p.x > max_x {
+                    max_x = p.x;
+                }
+                if p.y < min_y {
+                    min_y = p.y;
+                }
+                if p.y > max_y {
+                    max_y = p.y;
+                }
+                i += 1;
+            }
+            Aabb { min_x, min_y, max_x, max_y }
+        }
+    }
+}
+
+/// Closest point on segment `a-b` to `p` (integer, clamped).
+pub fn closest_on_seg(p: Point, a: Point, b: Point) -> Point
+    requires { coord_ok(p.x) && coord_ok(p.y) && coord_ok(a.x) && coord_ok(a.y) && coord_ok(b.x) && coord_ok(b.y) }
+{
+    let abx = (b.x - a.x) as i128;
+    let aby = (b.y - a.y) as i128;
+    let apx = (p.x - a.x) as i128;
+    let apy = (p.y - a.y) as i128;
+    let len2 = abx * abx + aby * aby;
+    if len2 == 0 {
+        return a;
+    }
+    let dot = apx * abx + apy * aby;
+    if dot <= 0 {
+        return a;
+    }
+    if dot >= len2 {
+        return b;
+    }
+    let t_num = dot;
+    let x = a.x as i128 + (abx * t_num) / len2;
+    let y = a.y as i128 + (aby * t_num) / len2;
+    Point { x: x as i64, y: y as i64 }
+}
+
+/// Closest pair of points between two segments (exact for disjoint segments;
+/// for intersecting segments returns a point on the intersection region).
+pub fn seg_seg_closest(a: Point, b: Point, c: Point, d: Point) -> (Point, Point)
+    requires { coord_ok(a.x) && coord_ok(a.y) && coord_ok(b.x) && coord_ok(b.y) && coord_ok(c.x) && coord_ok(c.y) && coord_ok(d.x) && coord_ok(d.y) }
+{
+    if segments_intersect(a, b, c, d) {
+        // proper intersection point via cross-product parameter, else shared endpoint
+        let r_x = (b.x - a.x) as i128;
+        let r_y = (b.y - a.y) as i128;
+        let s_x = (d.x - c.x) as i128;
+        let s_y = (d.y - c.y) as i128;
+        let den = r_x * s_y - r_y * s_x;
+        if den != 0 {
+            let qpx = (c.x - a.x) as i128;
+            let qpy = (c.y - a.y) as i128;
+            let t_num = qpx * s_y - qpy * s_x;
+            let x = a.x as i128 + (r_x * t_num) / den;
+            let y = a.y as i128 + (r_y * t_num) / den;
+            let p = Point { x: x as i64, y: y as i64 };
+            return (p, p);
+        }
+        // collinear overlap: pick the closest shared endpoint
+        let cands = [a, b, c, d];
+        let mut best = (a, c);
+        let mut best_d = i128::MAX;
+        let mut i = 0usize;
+        while i < 4 {
+            let mut j = 0usize;
+            while j < 4 {
+                let dd = dist_sq(cands[i], cands[j]);
+                if dd < best_d {
+                    best_d = dd;
+                    best = (cands[i], cands[j]);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        return best;
+    }
+    let p1 = closest_on_seg(a, c, d);
+    let mut best = (a, p1);
+    let mut best_d = dist_sq(a, p1);
+    let p2 = closest_on_seg(b, c, d);
+    let d2 = dist_sq(b, p2);
+    if d2 < best_d {
+        best_d = d2;
+        best = (b, p2);
+    }
+    let p3 = closest_on_seg(c, a, b);
+    let d3 = dist_sq(c, p3);
+    if d3 < best_d {
+        best_d = d3;
+        best = (p3, c);
+    }
+    let p4 = closest_on_seg(d, a, b);
+    let d4 = dist_sq(d, p4);
+    if d4 < best_d {
+        best = (p4, d);
+    }
+    best
+}
+
+fn core_points(s: &Shape) -> Vec<Point> {
+    match s {
+        Shape::Circle { c, .. } => vec![*c],
+        Shape::Capsule { a, b, .. } => vec![*a, *b],
+        Shape::Rect { c, hw, hh, .. } => rect_corners(*c, *hw, *hh).to_vec(),
+        Shape::Poly { pts } => pts.clone(),
+    }
+}
+
+fn core_edges(s: &Shape) -> Vec<(Point, Point)> {
+    match s {
+        Shape::Circle { .. } => Vec::new(),
+        Shape::Capsule { a, b, .. } => vec![(*a, *b)],
+        Shape::Rect { c, hw, hh, .. } => {
+            let r = rect_corners(*c, *hw, *hh);
+            vec![(r[0], r[1]), (r[1], r[2]), (r[2], r[3]), (r[3], r[0])]
+        }
+        Shape::Poly { pts } => {
+            let n = pts.len();
+            let mut out = Vec::new();
+            if n >= 2 {
+                let mut i = 0usize;
+                while i < n {
+                    out.push((pts[i], pts[(i + 1) % n]));
+                    i += 1;
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Closest points between the two shapes (used for counterexample locations and
+/// deterministic shift-vector fix suggestions).
+pub fn shape_closest_points(a: &Shape, b: &Shape) -> (Point, Point) {
+    let pa = core_points(a);
+    let pb = core_points(b);
+    let ea = core_edges(a);
+    let eb = core_edges(b);
+    let mut best: Option<(Point, Point, i128)> = None;
+    let mut consider = |p: Point, q: Point| {
+        let d = dist_sq(p, q);
+        match best {
+            None => best = Some((p, q, d)),
+            Some((_, _, bd)) => {
+                if d < bd {
+                    best = Some((p, q, d));
+                }
+            }
+        }
+    };
+    for p in &pa {
+        for q in &pb {
+            consider(*p, *q);
+        }
+    }
+    for p in &pa {
+        for (c, d) in &eb {
+            consider(*p, closest_on_seg(*p, *c, *d));
+        }
+    }
+    for q in &pb {
+        for (a1, b1) in &ea {
+            consider(closest_on_seg(*q, *a1, *b1), *q);
+        }
+    }
+    for (a1, b1) in &ea {
+        for (c, d) in &eb {
+            let (p, q) = seg_seg_closest(*a1, *b1, *c, *d);
+            consider(p, q);
+        }
+    }
+    let (mut p, mut q, d2) = match best {
+        Some(v) => v,
+        None => (pt(0, 0), pt(0, 0), 0),
+    };
+    let ra = shape_radius(a) as i128;
+    let rb = shape_radius(b) as i128;
+    if ra > 0 || rb > 0 {
+        let d = isqrt_i128(d2) as i128;
+        if d > 0 {
+            let dx = (q.x - p.x) as i128;
+            let dy = (q.y - p.y) as i128;
+            let px = p.x as i128 + dx * ra / d;
+            let py = p.y as i128 + dy * ra / d;
+            let qx = q.x as i128 - dx * rb / d;
+            let qy = q.y as i128 - dy * rb / d;
+            p = Point { x: px as i64, y: py as i64 };
+            q = Point { x: qx as i64, y: qy as i64 };
+        }
+    }
+    (p, q)
+}
+
+/// Translate a shape by (dx, dy).
+pub fn shape_translate(s: &Shape, dx: i64, dy: i64) -> Shape {
+    match s {
+        Shape::Circle { c, r } => Shape::Circle { c: Point { x: c.x + dx, y: c.y + dy }, r: *r },
+        Shape::Capsule { a, b, r } => Shape::Capsule {
+            a: Point { x: a.x + dx, y: a.y + dy },
+            b: Point { x: b.x + dx, y: b.y + dy },
+            r: *r,
+        },
+        Shape::Rect { c, hw, hh, r } => Shape::Rect { c: Point { x: c.x + dx, y: c.y + dy }, hw: *hw, hh: *hh, r: *r },
+        Shape::Poly { pts } => Shape::Poly {
+            pts: pts.iter().map(|p| Point { x: p.x + dx, y: p.y + dy }).collect(),
+        },
+    }
+}
+
+/// Rotate a point around the origin by a multiple of 90 degrees (clockwise in
+/// screen coordinates, i.e. standard math CCW for y-up; footprints are y-down
+/// so 90 means (x, y) -> (-y, x)).
+pub fn rotate_point(p: Point, rot: u16) -> Point {
+    match rot % 360 {
+        90 => Point { x: -p.y, y: p.x },
+        180 => Point { x: -p.x, y: -p.y },
+        270 => Point { x: p.y, y: -p.x },
+        _ => p,
+    }
+}
+
+pub fn shape_rotate(s: &Shape, rot: u16) -> Shape {
+    match s {
+        Shape::Circle { c, r } => Shape::Circle { c: rotate_point(*c, rot), r: *r },
+        Shape::Capsule { a, b, r } => Shape::Capsule { a: rotate_point(*a, rot), b: rotate_point(*b, rot), r: *r },
+        Shape::Rect { c, hw, hh, r } => {
+            let cc = rotate_point(*c, rot);
+            if rot % 180 == 90 {
+                Shape::Rect { c: cc, hw: *hh, hh: *hw, r: *r }
+            } else {
+                Shape::Rect { c: cc, hw: *hw, hh: *hh, r: *r }
+            }
+        }
+        Shape::Poly { pts } => Shape::Poly { pts: pts.iter().map(|p| rotate_point(*p, rot)).collect() },
+    }
+}
+
+/// Verification target: point-to-segment squared distance is symmetric in the
+/// segment endpoints and never exceeds the distance to either endpoint.
+pub fn point_seg_dist_sq_proved(p: Point, a: Point, b: Point) -> i128
+    requires { coord_ok(p.x) && coord_ok(p.y) && coord_ok(a.x) && coord_ok(a.y) && coord_ok(b.x) && coord_ok(b.y) }
+    ensures { result >= 0 && result == point_seg_dist_sq(p, b, a) && result <= dist_sq(p, a) && result <= dist_sq(p, b) }
+{
+    point_seg_dist_sq(p, a, b)
+}
+
+/// Verification target: segment-to-segment squared distance is symmetric and
+/// zero exactly when the closed segments intersect.
+pub fn seg_seg_dist_sq_proved(a: Point, b: Point, c: Point, d: Point) -> i128
+    requires { coord_ok(a.x) && coord_ok(a.y) && coord_ok(b.x) && coord_ok(b.y) && coord_ok(c.x) && coord_ok(c.y) && coord_ok(d.x) && coord_ok(d.y) }
+    ensures { result >= 0 && result == seg_seg_dist_sq(c, d, a, b) && ((result == 0) == segments_intersect(a, b, c, d)) }
+{
+    seg_seg_dist_sq(a, b, c, d)
+}
+
+/// Verification target: exact point-in-polygon predicate.
+pub fn point_in_poly_proved(p: Point, poly: &[Point]) -> bool
+    requires { coord_ok(p.x) && coord_ok(p.y) && poly.len() >= 3 }
+    ensures { result == point_in_poly(p, poly) }
+{
+    point_in_poly(p, poly)
+}
+
+/// Verification target: Theorem 1 clearance predicate.
+pub fn shape_clearance_ok_proved(a: &Shape, b: &Shape, d_min: i64) -> bool
+    requires { d_min >= 0 }
+    ensures { result == (shape_actual_dist_nm(a, b) >= d_min) && result == shape_clearance_ok(b, a, d_min) }
+{
+    shape_clearance_ok(a, b, d_min)
+}
+
+/// Verification target: copper connectivity predicate (touching or overlapping).
+pub fn shape_intersects_proved(a: &Shape, b: &Shape) -> bool
+    ensures { result == shape_intersects(b, a) }
+{
+    shape_intersects(a, b)
+}
+
+/// Verification target: polygon-to-polygon squared distance.
+pub fn poly_poly_dist_sq_proved(p: &[Point], q: &[Point]) -> i128
+    ensures { result >= 0 && result == poly_poly_dist_sq(q, p) }
+{
+    poly_poly_dist_sq(p, q)
+}
+
+/// Verification target: rotation by a multiple of 90 degrees is a bijection of order 4.
+pub fn rotate_point_proved(p: Point, rot: u16) -> Point
+    requires { coord_ok(p.x) && coord_ok(p.y) }
+    ensures { rotate_point(rotate_point(rotate_point(rotate_point(p, 90), 90), 90), 90) == p }
+    ensures { rotate_point(rotate_point(p, 90), 270) == p }
+{
+    rotate_point(p, rot)
+}

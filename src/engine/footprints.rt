@@ -1,0 +1,607 @@
+//! Built-in parametric footprint catalog (exact integer nanometre geometry).
+//! All coordinates are footprint-local; `place` rotates by 0/90/180/270 and
+//! translates to the board position.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PadShape {
+    Rect,
+    RoundRect,
+    Circle,
+    Oval,
+}
+
+#[derive(Clone, Debug)]
+pub struct PadDef {
+    pub pin: String,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    pub shape: PadShape,
+    pub r: i64,
+    pub drill: i64,
+    pub tht: bool,
+    pub mask: bool,
+    pub paste: bool,
+    pub mech: bool,
+    pub vmax_mv: i64,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FootprintDef {
+    pub name: String,
+    pub desc: String,
+    pub lcsc: String,
+    pub value: String,
+    pub prefix: String,
+    pub pads: Vec<PadDef>,
+    pub silk: Vec<(i64, i64, i64, i64)>,
+    pub body: (i64, i64, i64, i64),
+    pub courtyard: (i64, i64, i64, i64),
+}
+
+fn u(v: i64) -> i64 {
+    v * 1_000
+}
+
+fn pad(pin: &str, x_um: i64, y_um: i64, w_um: i64, h_um: i64, shape: PadShape) -> PadDef {
+    PadDef {
+        pin: pin.to_string(),
+        x: u(x_um),
+        y: u(y_um),
+        w: u(w_um),
+        h: u(h_um),
+        shape,
+        r: 0,
+        drill: 0,
+        tht: false,
+        mask: true,
+        paste: true,
+        mech: false,
+        vmax_mv: 0,
+        required: true,
+    }
+}
+
+fn smd(pin: &str, x_um: i64, y_um: i64, w_um: i64, h_um: i64) -> PadDef {
+    pad(pin, x_um, y_um, w_um, h_um, PadShape::Rect)
+}
+
+fn smd_rr(pin: &str, x_um: i64, y_um: i64, w_um: i64, h_um: i64, r_um: i64) -> PadDef {
+    let mut p = pad(pin, x_um, y_um, w_um, h_um, PadShape::RoundRect);
+    p.r = u(r_um);
+    p
+}
+
+fn smd_circle(pin: &str, x_um: i64, y_um: i64, dia_um: i64) -> PadDef {
+    pad(pin, x_um, y_um, dia_um, dia_um, PadShape::Circle)
+}
+
+fn tht(pin: &str, x_um: i64, y_um: i64, dia_um: i64, drill_um: i64) -> PadDef {
+    let mut p = pad(pin, x_um, y_um, dia_um, dia_um, PadShape::Circle);
+    p.drill = u(drill_um);
+    p.tht = true;
+    p.paste = false;
+    p
+}
+
+fn mech_pad(x_um: i64, y_um: i64, w_um: i64, h_um: i64) -> PadDef {
+    let mut p = smd("", x_um, y_um, w_um, h_um);
+    p.mech = true;
+    p.mask = false;
+    p.paste = false;
+    p.required = false;
+    p
+}
+
+impl PadDef {
+    fn vmax(mut self, mv: i64) -> PadDef {
+        self.vmax_mv = mv;
+        self
+    }
+    fn opt(mut self) -> PadDef {
+        self.required = false;
+        self
+    }
+}
+
+fn fp(
+    name: &str,
+    desc: &str,
+    lcsc: &str,
+    value: &str,
+    prefix: &str,
+    pads: Vec<PadDef>,
+    silk: Vec<(i64, i64, i64, i64)>,
+    body: (i64, i64, i64, i64),
+    courtyard: (i64, i64, i64, i64),
+) -> FootprintDef {
+    FootprintDef {
+        name: name.to_string(),
+        desc: desc.to_string(),
+        lcsc: lcsc.to_string(),
+        value: value.to_string(),
+        prefix: prefix.to_string(),
+        pads,
+        silk,
+        body,
+        courtyard,
+    }
+}
+
+fn passive(
+    name: &str,
+    desc: &str,
+    lcsc: &str,
+    value: &str,
+    prefix: &str,
+    pad_x: i64,
+    pad_w: i64,
+    pad_h: i64,
+    cy: i64,
+    body_w: i64,
+    body_h: i64,
+    silk_y: i64,
+    silk_x: i64,
+) -> FootprintDef {
+    let pads = vec![
+        smd("1", -pad_x, 0, pad_w, pad_h),
+        smd("2", pad_x, 0, pad_w, pad_h),
+    ];
+    let silk = vec![
+        (u(-silk_x), u(-silk_y), u(silk_x), u(-silk_y)),
+        (u(-silk_x), u(silk_y), u(silk_x), u(silk_y)),
+    ];
+    fp(
+        name,
+        desc,
+        lcsc,
+        value,
+        prefix,
+        pads,
+        silk,
+        (u(-body_w / 2), u(-body_h / 2), u(body_w / 2), u(body_h / 2)),
+        (u(-cy), u(-cy), u(cy), u(cy)),
+    )
+}
+
+fn header_1xn(n: usize) -> FootprintDef {
+    let mut pads = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        pads.push(tht(&format!("{}", i + 1), 0, -(i as i64) * 2540, 1700, 1000));
+        i += 1;
+    }
+    let y_bot = -((n as i64) - 1) * 2540;
+    let silk = vec![
+        (u(-1350), u(1350), u(1350), u(1350)),
+        (u(-1350), u(y_bot - 1350), u(1350), u(y_bot - 1350)),
+        (u(-1350), u(1350), u(-1350), u(y_bot - 1350)),
+        (u(1350), u(1350), u(1350), u(y_bot - 1350)),
+    ];
+    fp(
+        &format!("pin_header_1x{}", n),
+        &format!("1x{} 2.54mm pin header", n),
+        "C2337",
+        "PinHeader",
+        "J",
+        pads,
+        silk,
+        (u(-1270), u(y_bot - 1270), u(1270), u(1270)),
+        (u(-1500), u(y_bot - 1500), u(1500), u(1500)),
+    )
+}
+
+fn soic(n: usize, names: &[&str], lcsc: &str, value: &str, prefix: &str, vmax_default: i64) -> FootprintDef {
+    let mut pads = Vec::new();
+    let half = n / 2;
+    let mut i = 0usize;
+    while i < half {
+        let x = -(((half as i64) - 1) * 1270) / 2 + (i as i64) * 1270;
+        let mut p = smd(names[i], x, -2700, 600, 1500);
+        p.vmax_mv = vmax_default;
+        pads.push(p);
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < half {
+        let x = (((half as i64) - 1) * 1270) / 2 - (j as i64) * 1270;
+        let mut p = smd(names[half + j], x, 2700, 600, 1500);
+        p.vmax_mv = vmax_default;
+        pads.push(p);
+        j += 1;
+    }
+    let bx = ((half as i64) * 1270) / 2 + 650;
+    let silk = vec![
+        (u(-bx - 100), u(-1800), u(-bx - 100), u(1800)),
+        (u(bx + 100), u(-1800), u(bx + 100), u(1800)),
+        (u(-bx - 100), u(-1800), u(-bx + 200), u(-1800)),
+    ];
+    fp(
+        &format!("soic_{}", n),
+        &format!("SOIC-{} {}mm pitch", n, "1.27"),
+        lcsc,
+        value,
+        prefix,
+        pads,
+        silk,
+        (u(-bx), u(-2450), u(bx), u(2450)),
+        (u(-bx - 450), u(-3600), u(bx + 450), u(3600)),
+    )
+}
+
+pub fn footprint(name: &str) -> Option<FootprintDef> {
+    let n = name.trim();
+    match n {
+        "r_0402" => Some(passive("r_0402", "0402 resistor", "C25744", "10k", "R", 500, 500, 600, 1000, 1000, 500, 450, 150)),
+        "c_0402" => Some(passive("c_0402", "0402 capacitor", "C1525", "100nF", "C", 500, 500, 600, 1000, 1000, 500, 450, 150)),
+        "r_0603" => Some(passive("r_0603", "0603 resistor", "C25804", "10k", "R", 800, 800, 900, 1500, 1600, 800, 550, 300)),
+        "c_0603" => Some(passive("c_0603", "0603 capacitor", "C14663", "100nF", "C", 800, 800, 900, 1500, 1600, 800, 550, 300)),
+        "r_0805" => Some(passive("r_0805", "0805 resistor", "C17414", "10k", "R", 1000, 1000, 1200, 1900, 2000, 1250, 700, 350)),
+        "c_0805" => Some(passive("c_0805", "0805 capacitor", "C49678", "10uF", "C", 1000, 1000, 1200, 1900, 2000, 1250, 700, 350)),
+        "r_1206" => Some(passive("r_1206", "1206 resistor", "C17901", "10k", "R", 1500, 1200, 1400, 2500, 3200, 1600, 800, 500)),
+        "c_1206" => Some(passive("c_1206", "1206 capacitor", "C13585", "10uF", "C", 1500, 1200, 1400, 2500, 3200, 1600, 800, 500)),
+        "led_0603" => Some(passive("led_0603", "0603 LED", "C2286", "LED", "D", 800, 800, 900, 1500, 1600, 800, 550, 300)),
+        "led_0805" => Some(passive("led_0805", "0805 LED", "C2297", "LED", "D", 1000, 1000, 1200, 1900, 2000, 1250, 700, 350)),
+        "fuse_1206" => Some(passive("fuse_1206", "1206 fuse", "C17901", "Fuse", "F", 1500, 1200, 1400, 2500, 3200, 1600, 800, 500)),
+        "sot_23" => Some(fp(
+            "sot_23",
+            "SOT-23 3-pin",
+            "C21412",
+            "Q_NMOS",
+            "Q",
+            vec![
+                smd("1", -950, -1100, 600, 1000),
+                smd("2", 950, -1100, 600, 1000),
+                smd("3", 0, 1100, 600, 1000),
+            ],
+            vec![(u(-1400), u(-500), u(-1400), u(500)), (u(1400), u(-500), u(1400), u(500))],
+            (u(-1300), u(-700), u(1300), u(700)),
+            (u(-1600), u(-1750), u(1600), u(1750)),
+        )),
+        "sot_23_5" => Some(fp(
+            "sot_23_5",
+            "SOT-23-5 5-pin",
+            "C80670",
+            "LDO",
+            "U",
+            vec![
+                smd("1", -950, -1100, 600, 1000),
+                smd("2", 0, -1100, 600, 1000),
+                smd("3", 950, -1100, 600, 1000),
+                smd("4", 0, 1100, 600, 1000),
+                smd("5", 950, 1100, 600, 1000),
+            ],
+            vec![(u(-1400), u(-500), u(-1400), u(500)), (u(1400), u(-500), u(1400), u(500))],
+            (u(-1300), u(-700), u(1300), u(700)),
+            (u(-1600), u(-1750), u(1600), u(1750)),
+        )),
+        "sot_223" => Some(fp(
+            "sot_223",
+            "SOT-223 3+tab",
+            "C6186",
+            "AMS1117-3.3",
+            "U",
+            vec![
+                smd("1", -2300, -3150, 700, 1200),
+                smd("2", 0, -3150, 700, 1200),
+                smd("3", 2300, -3150, 700, 1200),
+                smd("4", 0, 3150, 3000, 1200),
+            ],
+            vec![(u(-3350), u(-1500), u(-3350), u(1500)), (u(3350), u(-1500), u(3350), u(1500))],
+            (u(-3250), u(-1750), u(3250), u(1750)),
+            (u(-3700), u(-3900), u(3700), u(3900)),
+        )),
+        "soic_8" => Some(soic(8, &["1", "2", "3", "4", "5", "6", "7", "8"], "C1234", "SOIC8", "U", 0)),
+        "soic_16" => Some(soic(
+            16,
+            &["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"],
+            "C1234",
+            "SOIC16",
+            "U",
+            0,
+        )),
+        "usb_c_16p" => Some(usb_c_16p()),
+        "esp32_s3_wroom" => Some(esp32_s3_wroom()),
+        "pin_header_1x2" => Some(header_1xn(2)),
+        "pin_header_1x3" => Some(header_1xn(3)),
+        "pin_header_1x4" => Some(header_1xn(4)),
+        "pin_header_1x5" => Some(header_1xn(5)),
+        "pin_header_1x6" => Some(header_1xn(6)),
+        "pin_header_1x8" => Some(header_1xn(8)),
+        "pin_header_1x10" => Some(header_1xn(10)),
+        "pin_header_2x3" => Some(fp(
+            "pin_header_2x3",
+            "2x3 2.54mm pin header",
+            "C2337",
+            "PinHeader",
+            "J",
+            vec![
+                tht("1", 0, 0, 1700, 1000),
+                tht("2", 2540, 0, 1700, 1000),
+                tht("3", 0, -2540, 1700, 1000),
+                tht("4", 2540, -2540, 1700, 1000),
+                tht("5", 0, -5080, 1700, 1000),
+                tht("6", 2540, -5080, 1700, 1000),
+            ],
+            vec![
+                (u(-1350), u(1350), u(3890), u(1350)),
+                (u(-1350), u(-6430), u(3890), u(-6430)),
+                (u(-1350), u(1350), u(-1350), u(-6430)),
+                (u(3890), u(1350), u(3890), u(-6430)),
+            ],
+            (u(-1270), u(-6350), u(3810), u(1270)),
+            (u(-1500), u(-6580), u(4040), u(1500)),
+        )),
+        "jst_sh_4p" => Some(fp(
+            "jst_sh_4p",
+            "JST-SH 4-pin I2C connector",
+            "C160404",
+            "JST-SH-4P",
+            "J",
+            vec![
+                smd("1", -1500, 0, 600, 1600).vmax(6000),
+                smd("2", -500, 0, 600, 1600).vmax(6000),
+                smd("3", 500, 0, 600, 1600).vmax(6000),
+                smd("4", 1500, 0, 600, 1600).vmax(6000),
+                mech_pad(-2600, 0, 1200, 1800),
+                mech_pad(2600, 0, 1200, 1800),
+            ],
+            vec![(u(-2000), u(-1500), u(2000), u(-1500)), (u(-2000), u(1500), u(2000), u(1500))],
+            (u(-3000), u(-1400), u(3000), u(1400)),
+            (u(-3300), u(-1800), u(3300), u(1800)),
+        )),
+        "tact_switch_4p" => Some(fp(
+            "tact_switch_4p",
+            "6x6mm tactile switch",
+            "C318884",
+            "SW_Push",
+            "SW",
+            vec![
+                tht("1", -3250, -2250, 1500, 900),
+                tht("1", -3250, 2250, 1500, 900),
+                tht("2", 3250, -2250, 1500, 900),
+                tht("2", 3250, 2250, 1500, 900),
+            ],
+            vec![
+                (u(-2000), u(-3100), u(2000), u(-3100)),
+                (u(-2000), u(3100), u(2000), u(3100)),
+                (u(-3100), u(-1000), u(-3100), u(1000)),
+                (u(3100), u(-1000), u(3100), u(1000)),
+            ],
+            (u(-3000), u(-3000), u(3000), u(3000)),
+            (u(-4100), u(-3600), u(4100), u(3600)),
+        )),
+        "tvs_sod323" => Some(fp(
+            "tvs_sod323",
+            "SOD-323 TVS diode",
+            "C2128",
+            "TVS",
+            "D",
+            vec![smd("1", -1100, 0, 600, 800), smd("2", 1100, 0, 600, 800)],
+            vec![(u(-500), u(-750), u(500), u(-750)), (u(-500), u(750), u(500), u(750))],
+            (u(-900), u(-650), u(900), u(650)),
+            (u(-1500), u(-900), u(1500), u(900)),
+        )),
+        "esd_sot23_6" => Some(fp(
+            "esd_sot23_6",
+            "SOT-23-6 2-channel ESD array",
+            "C1234",
+            "ESD",
+            "U",
+            vec![
+                smd("IO1", -950, -1100, 600, 1000).vmax(6000),
+                smd("GND", 0, -1100, 600, 1000),
+                smd("IO2", 950, -1100, 600, 1000).vmax(6000),
+                smd("VCC", 950, 1100, 600, 1000).vmax(6000),
+                smd("NC1", 0, 1100, 600, 1000).opt(),
+                smd("NC2", -950, 1100, 600, 1000).opt(),
+            ],
+            vec![(u(-1400), u(-500), u(-1400), u(500)), (u(1400), u(-500), u(1400), u(500))],
+            (u(-1300), u(-700), u(1300), u(700)),
+            (u(-1600), u(-1750), u(1600), u(1750)),
+        )),
+        "pd_controller_sop8" => Some(pd_controller()),
+        "ldo_sot223" => Some(ldo_sot223()),
+        "ldo_sot23_5" => Some(ldo_sot23_5()),
+        "l293d_soic16" => Some(l293d()),
+        "testpoint" => Some(fp(
+            "testpoint",
+            "1.5mm test point",
+            "",
+            "TP",
+            "TP",
+            vec![smd_circle("1", 0, 0, 1500)],
+            vec![],
+            (u(-500), u(-500), u(500), u(500)),
+            (u(-1000), u(-1000), u(1000), u(1000)),
+        )),
+        _ => None,
+    }
+}
+
+fn usb_c_16p() -> FootprintDef {
+    let names = ["GND", "VBUS", "CC1", "D+", "D-", "SBU1", "SBU2", "D-", "D+", "CC2", "VBUS", "GND"];
+    let mut pads = Vec::new();
+    let mut i = 0usize;
+    while i < 12 {
+        let x = -2750 + (i as i64) * 500;
+        let nm = names[i];
+        let mut p = smd_rr(nm, x, 0, 300, 1200, 50);
+        match nm {
+            "VBUS" => {
+                p.vmax_mv = 24000;
+            }
+            "CC1" | "CC2" => {
+                p.vmax_mv = 6000;
+            }
+            "D+" | "D-" | "SBU1" | "SBU2" => {
+                p.vmax_mv = 3600;
+                p.required = false;
+            }
+            _ => {}
+        }
+        pads.push(p);
+        i += 1;
+    }
+    for (sx, sy) in [(-3500i64, -1500i64), (3500, -1500), (-3500, 1500), (3500, 1500)] {
+        pads.push(smd("SHIELD", sx, sy, 1200, 1400));
+    }
+    fp(
+        "usb_c_16p",
+        "USB-C 16-pin receptacle (USB 2.0 + PD)",
+        "C2765186",
+        "USB-C-16P",
+        "J",
+        pads,
+        vec![
+            (u(-4400), u(-3600), u(4400), u(-3600)),
+            (u(-4400), u(3600), u(4400), u(3600)),
+            (u(4500), u(-3600), u(4500), u(3600)),
+        ],
+        (u(-4500), u(-3500), u(4500), u(3500)),
+        (u(-4700), u(-3700), u(4700), u(3700)),
+    )
+}
+
+fn esp32_s3_wroom() -> FootprintDef {
+    let left = ["V3V3", "EN", "IO4", "IO5", "IO6", "IO7", "IO15", "IO16", "IO17", "IO18", "IO8", "IO19", "IO20", "IO3"];
+    let right = ["GND", "TX", "RX", "IO1", "IO2", "IO42", "IO41", "IO40", "IO39", "IO38", "IO37", "IO36", "IO35", "IO0"];
+    let bottom = ["IO9", "IO10", "IO11", "IO12", "IO13", "IO14", "IO21", "IO47", "IO48", "GND"];
+    let mut pads = Vec::new();
+    let mut i = 0usize;
+    while i < 14 {
+        let y = -8255 + (i as i64) * 1270;
+        let mut p = smd(left[i], -9000, y, 1800, 900);
+        p.vmax_mv = if left[i] == "V3V3" || left[i] == "EN" { 3600 } else { 3600 };
+        if left[i] != "V3V3" && left[i] != "EN" {
+            p.required = false;
+        }
+        pads.push(p);
+        i += 1;
+    }
+    i = 0;
+    while i < 14 {
+        let y = 8255 - (i as i64) * 1270;
+        let mut p = smd(right[i], 9000, y, 1800, 900);
+        p.vmax_mv = 3600;
+        if right[i] != "GND" {
+            p.required = false;
+        }
+        pads.push(p);
+        i += 1;
+    }
+    i = 0;
+    while i < 10 {
+        let x = -5715 + (i as i64) * 1270;
+        let mut p = smd(bottom[i], x, -12000, 900, 1800);
+        p.vmax_mv = 3600;
+        if bottom[i] != "GND" {
+            p.required = false;
+        }
+        pads.push(p);
+        i += 1;
+    }
+    fp(
+        "esp32_s3_wroom",
+        "ESP32-S3-WROOM-1 module (18x25.5mm, 1.27mm pitch)",
+        "C2913202",
+        "ESP32-S3-WROOM-1",
+        "U",
+        pads,
+        vec![
+            (u(-10100), u(-8700), u(-10100), u(8700)),
+            (u(10100), u(-8700), u(10100), u(8700)),
+            (u(-8000), u(13100), u(8000), u(13100)),
+            (u(-8000), u(-13100), u(8000), u(-13100)),
+        ],
+        (u(-9000), u(-12750), u(9000), u(12750)),
+        (u(-10200), u(-13800), u(10200), u(13800)),
+    )
+}
+
+fn pd_controller() -> FootprintDef {
+    let names = ["CC1", "CC2", "VBUS", "GND", "VDD", "CFG1", "CFG2", "PG"];
+    let mut d = soic(8, &names, "C2835408", "CH224K", "U", 6000);
+    d.name = "pd_controller_sop8".to_string();
+    d.desc = "USB-C PD sink controller (SOP-8)".to_string();
+    for p in d.pads.iter_mut() {
+        match p.pin.as_str() {
+            "VBUS" => p.vmax_mv = 24000,
+            "GND" => p.vmax_mv = 0,
+            _ => p.vmax_mv = 6000,
+        }
+    }
+    d
+}
+
+fn ldo_sot223() -> FootprintDef {
+    let mut d = fp(
+        "ldo_sot223",
+        "SOT-223 3.3V LDO (AMS1117-3.3)",
+        "C6186",
+        "AMS1117-3.3",
+        "U",
+        vec![
+            smd("GND", -2300, -3150, 700, 1200),
+            smd("VOUT", 0, -3150, 700, 1200).vmax(6000),
+            smd("VIN", 2300, -3150, 700, 1200).vmax(15000),
+            smd("TAB", 0, 3150, 3000, 1200).vmax(6000),
+        ],
+        vec![(u(-3350), u(-1500), u(-3350), u(1500)), (u(3350), u(-1500), u(3350), u(1500))],
+        (u(-3250), u(-1750), u(3250), u(1750)),
+        (u(-3700), u(-3900), u(3700), u(3900)),
+    );
+    d.name = "ldo_sot223".to_string();
+    d
+}
+
+fn ldo_sot23_5() -> FootprintDef {
+    let mut d = fp(
+        "ldo_sot23_5",
+        "SOT-23-5 ultra-low-noise LDO (LP5907)",
+        "C80670",
+        "LP5907-3.3",
+        "U",
+        vec![
+            smd("IN", -950, -1100, 600, 1000).vmax(6000),
+            smd("GND", 0, -1100, 600, 1000),
+            smd("EN", 950, -1100, 600, 1000).vmax(6000),
+            smd("BYP", 0, 1100, 600, 1000).vmax(6000),
+            smd("OUT", 950, 1100, 600, 1000).vmax(6000),
+        ],
+        vec![(u(-1400), u(-500), u(-1400), u(500)), (u(1400), u(-500), u(1400), u(500))],
+        (u(-1300), u(-700), u(1300), u(700)),
+        (u(-1600), u(-1750), u(1600), u(1750)),
+    );
+    d.name = "ldo_sot23_5".to_string();
+    d
+}
+
+fn l293d() -> FootprintDef {
+    let names = [
+        "EN1", "IN1", "OUT1", "GND", "GND", "OUT2", "IN2", "VM", "VCC", "IN3", "OUT3", "GND", "GND", "OUT4", "IN4", "EN2",
+    ];
+    let mut d = soic(16, &names, "C9064", "L293D", "U", 7000);
+    d.name = "l293d_soic16".to_string();
+    d.desc = "L293D dual H-bridge motor driver (SOIC-16)".to_string();
+    for p in d.pads.iter_mut() {
+        match p.pin.as_str() {
+            "VM" | "OUT1" | "OUT2" | "OUT3" | "OUT4" => p.vmax_mv = 36000,
+            "GND" => p.vmax_mv = 0,
+            _ => p.vmax_mv = 7000,
+        }
+    }
+    d
+}
+
+pub fn footprint_names() -> Vec<&'static str> {
+    vec![
+        "r_0402", "c_0402", "r_0603", "c_0603", "r_0805", "c_0805", "r_1206", "c_1206", "led_0603", "led_0805",
+        "fuse_1206", "sot_23", "sot_23_5", "sot_223", "soic_8", "soic_16", "usb_c_16p", "esp32_s3_wroom",
+        "pin_header_1x2", "pin_header_1x3", "pin_header_1x4", "pin_header_1x5", "pin_header_1x6", "pin_header_1x8",
+        "pin_header_1x10", "pin_header_2x3", "jst_sh_4p", "tact_switch_4p", "tvs_sod323", "esd_sot23_6",
+        "pd_controller_sop8", "ldo_sot223", "ldo_sot23_5", "l293d_soic16", "testpoint",
+    ]
+}

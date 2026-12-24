@@ -1,0 +1,44 @@
+//! Deterministic in-place heapsort (O(n log n), no allocation).
+//!
+//! Used instead of `slice::sort_by` so the static binary stays small: one
+//! compact instantiation per element type instead of the full driftsort.
+
+use std::cmp::Ordering;
+
+pub fn sort_by<T, F: FnMut(&T, &T) -> Ordering>(v: &mut [T], mut cmp: F) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let mut start = n / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down(v, start, n, &mut cmp);
+    }
+    let mut end = n;
+    while end > 1 {
+        end -= 1;
+        v.swap(0, end);
+        sift_down(v, 0, end, &mut cmp);
+    }
+}
+
+fn sift_down<T, F: FnMut(&T, &T) -> Ordering>(v: &mut [T], mut root: usize, end: usize, cmp: &mut F) {
+    loop {
+        let left = root * 2 + 1;
+        if left >= end {
+            break;
+        }
+        let mut child = left;
+        let right = left + 1;
+        if right < end && cmp(&v[left], &v[right]) == Ordering::Less {
+            child = right;
+        }
+        if cmp(&v[root], &v[child]) == Ordering::Less {
+            v.swap(root, child);
+            root = child;
+        } else {
+            break;
+        }
+    }
+}

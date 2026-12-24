@@ -1,0 +1,214 @@
+//! KiCad S-expression writer (`<board>.kicad_pcb`, version 20221018).
+//! Produces a valid board that opens directly in KiCad 7/8 with footprints,
+//! pads, nets, tracks, vias, pours, silkscreen and the Edge.Cuts outline.
+
+use crate::model::*;
+
+use super::super::engine::footprints::{footprint, PadShape};
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn mm(nm: i64) -> String {
+    format_mm(nm)
+}
+
+fn pad_type(pd: &super::super::engine::footprints::PadDef) -> &'static str {
+    match pd.shape {
+        PadShape::Rect => "rect",
+        PadShape::RoundRect => "roundrect",
+        PadShape::Circle => "circle",
+        PadShape::Oval => "oval",
+    }
+}
+
+pub fn kicad_pcb(board: &Board) -> String {
+    let mut s = String::new();
+    s.push_str("(kicad_pcb (version 20221018) (generator veriboard)\n");
+    s.push_str("  (general (thickness 1.6))\n");
+    s.push_str("  (paper \"A4\")\n");
+    s.push_str("  (layers\n");
+    s.push_str("    (0 \"F.Cu\" signal)\n");
+    if board.layer_count >= 4 {
+        s.push_str("    (1 \"In1.Cu\" signal)\n");
+        s.push_str("    (2 \"In2.Cu\" signal)\n");
+    }
+    s.push_str("    (31 \"B.Cu\" signal)\n");
+    s.push_str("    (36 \"B.SilkS\" user \"B.Silkscreen\")\n");
+    s.push_str("    (37 \"F.SilkS\" user \"F.Silkscreen\")\n");
+    s.push_str("    (38 \"B.Mask\" user)\n");
+    s.push_str("    (39 \"F.Mask\" user)\n");
+    s.push_str("    (44 \"Edge.Cuts\" user)\n");
+    s.push_str("  )\n");
+    s.push_str(&format!("  (setup (pad_to_mask_clearance {}))\n", mm(board.fab.mask_expansion_nm)));
+    s.push_str("  (net 0 \"\")\n");
+    for (i, n) in board.nets.iter().enumerate() {
+        s.push_str(&format!("  (net {} \"{}\")\n", i + 1, esc(&n.name)));
+    }
+
+    // footprints
+    for (ci, c) in board.comps.iter().enumerate() {
+        if c.is_port || c.footprint.starts_with("block:") || c.footprint == "block_ports" {
+            continue;
+        }
+        let fd = match footprint(&c.footprint) {
+            Some(f) => f,
+            None => continue,
+        };
+        let layer = if c.side == Side::Top { "F.Cu" } else { "B.Cu" };
+        let silk_layer = if c.side == Side::Top { "F.SilkS" } else { "B.SilkS" };
+        s.push_str(&format!(
+            "  (footprint \"veriboard:{}\" (layer \"{}\") (at {} {} {})\n",
+            c.footprint,
+            layer,
+            mm(c.at.x),
+            mm(c.at.y),
+            c.rot
+        ));
+        s.push_str(&format!(
+            "    (property \"Reference\" \"{}\" (at 0 -1.5 0) (layer \"{}\") (effects (font (size 1 1) (thickness 0.15))))\n",
+            esc(&c.refdes),
+            silk_layer
+        ));
+        s.push_str(&format!(
+            "    (property \"Value\" \"{}\" (at 0 1.5 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))))\n",
+            esc(&c.value)
+        ));
+        let has_tht = fd.pads.iter().any(|pd| pd.tht);
+        if has_tht {
+            s.push_str("    (attr through_hole)\n");
+        } else {
+            s.push_str("    (attr smd)\n");
+        }
+        // pads in layout order
+        let mut pad_pairs: Vec<(&super::super::engine::footprints::PadDef, &Pad)> = Vec::new();
+        let mut pidx = 0usize;
+        for p in &board.pads {
+            if p.comp == ci {
+                if let Some(pd) = fd.pads.get(pidx) {
+                    pad_pairs.push((pd, p));
+                }
+                pidx += 1;
+            }
+        }
+        for (pd, p) in &pad_pairs {
+            let net_part = match p.net {
+                Some(n) => format!(" (net {} \"{}\")", n + 1, esc(&board.nets[n].name)),
+                None => String::new(),
+            };
+            let name = if pd.mech { String::new() } else { pd.pin.clone() };
+            if pd.tht {
+                s.push_str(&format!(
+                    "    (pad \"{}\" thru_hole circle (at {} {}) (size {} {}) (drill {}) (layers \"*.Cu\" \"*.Mask\"){})\n",
+                    esc(&name),
+                    mm(pd.x),
+                    mm(pd.y),
+                    mm(pd.w),
+                    mm(pd.w),
+                    mm(pd.drill),
+                    net_part
+                ));
+            } else {
+                let layers = if c.side == Side::Top {
+                    if pd.paste { "\"F.Cu\" \"F.Paste\" \"F.Mask\"" } else { "\"F.Cu\" \"F.Mask\"" }
+                } else if pd.paste {
+                    "\"B.Cu\" \"B.Paste\" \"B.Mask\""
+                } else {
+                    "\"B.Cu\" \"B.Mask\""
+                };
+                let extra = if pd.shape == PadShape::RoundRect {
+                    format!(" (roundrect_rratio {:.2})", pd.r as f64 / (pd.w.min(pd.h).max(1) as f64))
+                } else {
+                    String::new()
+                };
+                s.push_str(&format!(
+                    "    (pad \"{}\" smd {} (at {} {}) (size {} {}) (layers {}){}{})\n",
+                    esc(&name),
+                    pad_type(pd),
+                    mm(pd.x),
+                    mm(pd.y),
+                    mm(pd.w),
+                    mm(pd.h),
+                    layers,
+                    extra,
+                    net_part
+                ));
+            }
+        }
+        s.push_str("  )\n");
+    }
+    // mounting holes as NPTH footprints
+    for (hi, h) in board.holes.iter().enumerate() {
+        s.push_str(&format!(
+            "  (footprint \"veriboard:MountingHole\" (layer \"F.Cu\") (at {} {} 0)\n",
+            mm(h.at.x),
+            mm(h.at.y)
+        ));
+        s.push_str(&format!("    (property \"Reference\" \"H{}\" (at 0 0 0) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))))\n", hi));
+        s.push_str("    (attr exclude_from_pos_files exclude_from_bom)\n");
+        s.push_str(&format!(
+            "    (pad \"\" np_thru_hole circle (at 0 0) (size {} {}) (drill {}) (layers \"*.Cu\" \"*.Mask\"))\n",
+            mm(h.drill),
+            mm(h.drill),
+            mm(h.drill)
+        ));
+        s.push_str("  )\n");
+    }
+    // segments
+    for t in &board.traces {
+        s.push_str(&format!(
+            "  (segment (start {} {}) (end {} {}) (width {}) (layer \"{}\") (net {}))\n",
+            mm(t.a.x),
+            mm(t.a.y),
+            mm(t.b.x),
+            mm(t.b.y),
+            mm(t.width),
+            t.layer.name(),
+            t.net + 1
+        ));
+    }
+    // vias
+    for v in &board.vias {
+        s.push_str(&format!(
+            "  (via (at {} {}) (size {}) (drill {}) (layers \"F.Cu\" \"B.Cu\") (net {}))\n",
+            mm(v.at.x),
+            mm(v.at.y),
+            mm(v.dia),
+            mm(v.drill),
+            v.net + 1
+        ));
+    }
+    // pours as filled graphic rectangles on the pour layer
+    for p in &board.pours {
+        s.push_str(&format!(
+            "  (gr_rect (start {} {}) (end {} {}) (stroke (width 0) (type solid)) (fill solid) (layer \"{}\"))\n",
+            mm(p.min.x),
+            mm(p.min.y),
+            mm(p.max.x),
+            mm(p.max.y),
+            p.layer.name()
+        ));
+    }
+    // silkscreen
+    for sk in &board.silk {
+        let layer = if sk.side == Side::Top { "F.SilkS" } else { "B.SilkS" };
+        s.push_str(&format!(
+            "  (gr_line (start {} {}) (end {} {}) (stroke (width {}) (type solid)) (layer \"{}\"))\n",
+            mm(sk.a.x),
+            mm(sk.a.y),
+            mm(sk.b.x),
+            mm(sk.b.y),
+            mm(sk.width),
+            layer
+        ));
+    }
+    // board outline
+    s.push_str(&format!(
+        "  (gr_rect (start 0 0) (end {} {}) (stroke (width 0.1) (type solid)) (fill none) (layer \"Edge.Cuts\"))\n",
+        mm(board.width),
+        mm(board.height)
+    ));
+    s.push_str(")\n");
+    s
+}

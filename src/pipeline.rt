@@ -1,0 +1,211 @@
+//! End-to-end compile pipeline: parse -> lower -> layout -> route -> pour ->
+//! verify -> certify.  Shared by the CLI, MCP server and variant explorer.
+
+use crate::dsl::parser::parse_file;
+use crate::engine::cert::build_cert;
+use crate::engine::fab::fab_profile;
+use crate::engine::layout::{build_board, rebuild_copper};
+use crate::engine::lower::lower_ast;
+use crate::engine::pour::generate_pours;
+use crate::engine::router::{route_board, stitch_pours, RouterParams};
+use crate::engine::verify::verify;
+use crate::kernel::selfcheck::run_selfcheck;
+use crate::model::*;
+use std::time::Instant;
+
+#[derive(Clone)]
+pub struct CompileOpts {
+    pub fab_override: Option<String>,
+    pub blocks_dir: String,
+    pub params: Vec<(String, i64)>,
+    pub router: RouterParams,
+}
+
+impl CompileOpts {
+    pub fn default_opts() -> CompileOpts {
+        CompileOpts { fab_override: None, blocks_dir: "blocks".to_string(), params: Vec::new(), router: RouterParams::default_params() }
+    }
+}
+
+pub struct CompileResult {
+    pub board: Option<Board>,
+    pub sng: Option<Sng>,
+    pub report: Report,
+    pub cert_json: String,
+    pub diags: Vec<Diag>,
+    pub elapsed_ms_x100: i64,
+    pub compile_ms_x100: i64,
+    pub verify_ms_x100: i64,
+}
+
+fn failed_report(diags: Vec<Diag>) -> Report {
+    let theorems = vec![
+        TheoremResult {
+            id: "T1_DRC_CLEARANCE".to_string(),
+            title: "Electrical zero-short & clearance".to_string(),
+            status: "FAILED".to_string(),
+            obligations: 0,
+            violations: 0,
+            method: "not reached".to_string(),
+        },
+        TheoremResult {
+            id: "T2_LVS_ERC_EQUIVALENCE".to_string(),
+            title: "Physical-to-logical equivalence (LVS/ERC)".to_string(),
+            status: "FAILED".to_string(),
+            obligations: 0,
+            violations: 0,
+            method: "not reached".to_string(),
+        },
+        TheoremResult {
+            id: "T3_POWER_ISOLATION_IPC2221".to_string(),
+            title: "Power domain isolation & IPC-2221 ampacity".to_string(),
+            status: "FAILED".to_string(),
+            obligations: 0,
+            violations: 0,
+            method: "not reached".to_string(),
+        },
+        TheoremResult {
+            id: "T4_DFM_ENVELOPE".to_string(),
+            title: "Manufacturing envelope compliance (DFM)".to_string(),
+            status: "FAILED".to_string(),
+            obligations: 0,
+            violations: 0,
+            method: "not reached".to_string(),
+        },
+    ];
+    Report { ok: false, parse_ok: false, diags, theorems, drc_violations: 0, erc_violations: 0, lvs_violations: 0, ipc_violations: 0, dfm_violations: 0, min_clearance_nm: 0, min_ampacity_margin_pct: 0 }
+}
+
+fn failed_cert(name: &str, report: &Report) -> String {
+    let mut th: Vec<crate::json::Json> = Vec::new();
+    for t in &report.theorems {
+        th.push(crate::json::Json::obj(vec![
+            ("id", crate::json::Json::s(&t.id)),
+            ("status", crate::json::Json::s(&t.status)),
+            ("obligations", crate::json::Json::i(t.obligations as i64)),
+            ("violations", crate::json::Json::i(t.violations as i64)),
+        ]));
+    }
+    let root = crate::json::Json::obj(vec![
+        ("schema", crate::json::Json::s(SCHEMA_CERT)),
+        ("tool", crate::json::Json::s(&format!("veriboard {}", VERSION))),
+        ("board", crate::json::Json::s(name)),
+        ("result", crate::json::Json::s("FAILED")),
+        ("violations", crate::json::Json::i(report.error_count() as i64)),
+        ("theorems", crate::json::Json::Arr(th)),
+    ]);
+    crate::json::to_string_pretty(&root)
+}
+
+pub fn compile_source(source: &str, file: &str, opts: &CompileOpts) -> CompileResult {
+    let t0 = Instant::now();
+    let ast = match parse_file(file, source) {
+        Ok(a) => a,
+        Err(d) => {
+            let report = failed_report(vec![d.clone()]);
+            let cert = failed_cert(file, &report);
+            let el = t0.elapsed().as_micros() as i64 / 10;
+            return CompileResult { board: None, sng: None, report, cert_json: cert, diags: vec![d], elapsed_ms_x100: el, compile_ms_x100: el, verify_ms_x100: 0 };
+        }
+    };
+    let name = ast.name.clone();
+    let mut sng = match lower_ast(&ast, &opts.blocks_dir, &opts.params) {
+        Ok(s) => s,
+        Err(diags) => {
+            let report = failed_report(diags.clone());
+            let cert = failed_cert(&name, &report);
+            let el = t0.elapsed().as_micros() as i64 / 10;
+            return CompileResult { board: None, sng: None, report, cert_json: cert, diags, elapsed_ms_x100: el, compile_ms_x100: el, verify_ms_x100: 0 };
+        }
+    };
+    if let Some(f) = &opts.fab_override {
+        sng.fab_name = f.clone();
+    }
+    let fab = match fab_profile(&sng.fab_name) {
+        Some(f) => f,
+        None => {
+            let mut d = Diag::new("FAB_UNKNOWN", "T4_DFM_ENVELOPE", &format!("unknown fab profile '{}'", sng.fab_name));
+            d.fix = Some("use jlcpcb_2l, jlcpcb_4l, pcbway_2l or oshpark_2l".to_string());
+            let report = failed_report(vec![d.clone()]);
+            let cert = failed_cert(&name, &report);
+            let el = t0.elapsed().as_micros() as i64 / 10;
+            return CompileResult { board: None, sng: None, report, cert_json: cert, diags: vec![d], elapsed_ms_x100: el, compile_ms_x100: el, verify_ms_x100: 0 };
+        }
+    };
+    if sng.layer_count > fab.layers_max {
+        let mut d = Diag::new(
+            "FAB_LAYERS",
+            "T4_DFM_ENVELOPE",
+            &format!("fab profile '{}' supports at most {} layers, board requests {}", fab.name, fab.layers_max, sng.layer_count),
+        );
+        d.fix = Some(format!("use layers {} or choose a 4-layer profile such as jlcpcb_4l", fab.layers_max));
+        let report = failed_report(vec![d.clone()]);
+        let cert = failed_cert(&name, &report);
+        let el = t0.elapsed().as_micros() as i64 / 10;
+        return CompileResult { board: None, sng: None, report, cert_json: cert, diags: vec![d], elapsed_ms_x100: el, compile_ms_x100: el, verify_ms_x100: 0 };
+    }
+
+    let mut board = build_board(&sng, &fab);
+    route_board(&mut board, &opts.router);
+    generate_pours(&mut board);
+    rebuild_copper(&mut board);
+    stitch_pours(&mut board, &opts.router);
+    let compile_ms = t0.elapsed().as_micros() as i64 / 10;
+
+    let tv = Instant::now();
+    let report = verify(&board);
+    let verify_ms = tv.elapsed().as_micros() as i64 / 10;
+
+    // metrics
+    let mut total_len: i64 = 0;
+    for t in &board.traces {
+        let dx = (t.b.x - t.a.x) as i128;
+        let dy = (t.b.y - t.a.y) as i128;
+        total_len += crate::kernel::grid::isqrt_i128(dx * dx + dy * dy);
+    }
+    let mut phys_comps = 0usize;
+    for c in &board.comps {
+        if !c.is_port {
+            phys_comps += 1;
+        }
+    }
+    let area_x100 = (board.width as i128 * board.height as i128 / 10_000_000_000i128) as i64;
+    let drc_pairs = report.theorems.first().map(|t| t.obligations).unwrap_or(0);
+    board.metrics = Metrics {
+        components: phys_comps,
+        pads: board.pads.len(),
+        nets: board.nets.len(),
+        traces: board.traces.len(),
+        vias: board.vias.len(),
+        pours: board.pours.len(),
+        holes: board.holes.len(),
+        copper_primitives: board.copper.len(),
+        total_trace_len_nm: total_len,
+        board_area_mm2_x100: area_x100,
+        min_clearance_nm: report.min_clearance_nm,
+        min_ampacity_margin_pct: report.min_ampacity_margin_pct,
+        drc_pairs_checked: drc_pairs,
+        compile_ms_x100: compile_ms,
+        verify_ms_x100: verify_ms,
+        export_ms_x100: 0,
+        render_ms_x100: 0,
+    };
+    let elapsed = t0.elapsed().as_micros() as i64 / 10;
+    let kc = run_selfcheck();
+    let cert = build_cert(&board, &report, kc.checks, kc.failed, elapsed);
+    let diags = report.diags.clone();
+    CompileResult { board: Some(board), sng: Some(sng), report, cert_json: cert, diags, elapsed_ms_x100: elapsed, compile_ms_x100: compile_ms, verify_ms_x100: verify_ms }
+}
+
+pub fn compile_path(path: &str, opts: &CompileOpts) -> CompileResult {
+    match std::fs::read_to_string(path) {
+        Ok(src) => compile_source(&src, path, opts),
+        Err(e) => {
+            let mut d = Diag::new("IO_READ", "PARSE", &format!("cannot read '{}': {}", path, e));
+            d.fix = Some("check the path and file permissions".to_string());
+            let report = failed_report(vec![d.clone()]);
+            let cert = failed_cert(path, &report);
+            CompileResult { board: None, sng: None, report, cert_json: cert, diags: vec![d], elapsed_ms_x100: 0, compile_ms_x100: 0, verify_ms_x100: 0 }
+        }
+    }
+}

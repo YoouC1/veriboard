@@ -1,0 +1,125 @@
+//! Disjoint-Set Union (Union-Find) with path compression and union by rank.
+//! Theorem 2 (LVS) uses it to prove that every logical net maps to exactly one
+//! connected physical copper component and that no component mixes two nets.
+
+pub struct Dsu {
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+    components: usize,
+}
+
+impl Dsu {
+    pub fn new(n: usize) -> Dsu
+        ensures { result.len() == n }
+        ensures { result.components() == n }
+    {
+        let mut parent = Vec::with_capacity(n);
+        let mut rank = Vec::with_capacity(n);
+        let mut i = 0usize;
+        while i < n {
+            parent.push(i);
+            rank.push(0);
+            i += 1;
+        }
+        Dsu { parent, rank, components: n }
+    }
+
+    pub fn len(&self) -> usize {
+        self.parent.len()
+    }
+
+    pub fn components(&self) -> usize {
+        self.components
+    }
+
+    /// Find the representative of `x`, compressing the path.
+    pub fn find(&mut self, x: usize) -> usize
+        requires { x < self.parent.len() }
+        ensures { result < self.parent.len() }
+        ensures { self.parent[result] == result }
+    {
+        if x >= self.parent.len() {
+            return 0;
+        }
+        let mut r = x;
+        let mut guard = 0usize;
+        while self.parent[r] != r
+            invariant { r < self.parent.len() }
+        {
+            r = self.parent[r];
+            guard += 1;
+            if guard > self.parent.len() {
+                break;
+            }
+        }
+        let mut c = x;
+        let mut guard2 = 0usize;
+        while self.parent[c] != c
+            invariant { c < self.parent.len() }
+        {
+            let next = self.parent[c];
+            self.parent[c] = r;
+            c = next;
+            guard2 += 1;
+            if guard2 > self.parent.len() {
+                break;
+            }
+        }
+        r
+    }
+
+    /// Merge the sets of `a` and `b`; returns true if they were distinct.
+    pub fn union(&mut self, a: usize, b: usize) -> bool
+        requires { a < self.parent.len() && b < self.parent.len() }
+        ensures { self.find(a) == self.find(b) }
+    {
+        if a >= self.parent.len() || b >= self.parent.len() {
+            return false;
+        }
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return false;
+        }
+        let rank_a = self.rank[ra];
+        let rank_b = self.rank[rb];
+        if rank_a < rank_b {
+            self.parent[ra] = rb;
+        } else if rank_a > rank_b {
+            self.parent[rb] = ra;
+        } else {
+            self.parent[rb] = ra;
+            self.rank[ra] = rank_a.saturating_add(1);
+        }
+        if self.components > 0 {
+            self.components -= 1;
+        }
+        true
+    }
+
+    pub fn connected(&mut self, a: usize, b: usize) -> bool
+        requires { a < self.parent.len() && b < self.parent.len() }
+    {
+        if a >= self.parent.len() || b >= self.parent.len() {
+            return false;
+        }
+        self.find(a) == self.find(b)
+    }
+}
+
+/// Verification target: union makes two elements connected and preserves the
+/// invariant that every representative is its own parent.
+pub fn dsu_union_proved(dsu: &mut Dsu, a: usize, b: usize) -> bool
+    requires { a < dsu.len() && b < dsu.len() }
+    ensures { dsu.connected(a, b) }
+{
+    dsu.union(a, b)
+}
+
+/// Verification target: find returns a root and is idempotent.
+pub fn dsu_find_proved(dsu: &mut Dsu, x: usize) -> usize
+    requires { x < dsu.len() }
+    ensures { result < dsu.len() && dsu.find(result) == result && dsu.find(x) == result }
+{
+    dsu.find(x)
+}

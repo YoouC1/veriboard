@@ -1,0 +1,191 @@
+//! Deterministic proof certificate (`veriboard.cert.json`).
+//! Hashes the normalized SNG, geometry, fab profile and theorem table with
+//! SHA-256 so any change to the logical or physical design invalidates it.
+
+use crate::json::{to_string_pretty, Json};
+use crate::kernel::geom::Shape;
+use crate::model::*;
+use crate::sha256::sha256_hex;
+
+pub fn normalized_sng(sng: &Sng) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("sng/v1|{}|{}|{}|{}|{}|{}|{}|{}\n", sng.name, sng.title, sng.fab_name, sng.width_nm, sng.height_nm, sng.layer_count, sng.soldermask, sng.source_hash));
+    for c in &sng.comps {
+        s.push_str(&format!(
+            "C|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            c.refdes,
+            c.footprint,
+            c.value,
+            c.lcsc,
+            c.at.x,
+            c.at.y,
+            c.rot,
+            c.side.name(),
+            c.pins.join(",")
+        ));
+    }
+    for n in &sng.nets {
+        let mut pins: Vec<String> = n.pins.iter().map(|p| format!("{}.{}", p.comp, p.pin)).collect();
+        sort_by(&mut pins, |a, b| a.cmp(b));
+        s.push_str(&format!(
+            "N|{}|{}|{}|{}|{}|{}\n",
+            n.name,
+            n.kind.label(),
+            pins.join(","),
+            n.pour_layer.map(|l| l.name()).unwrap_or("-"),
+            n.pour_clearance_nm,
+            n.route_width_nm.unwrap_or(0)
+        ));
+    }
+    for (k, v) in &sng.params {
+        s.push_str(&format!("P|{}|{}\n", k, v));
+    }
+    s
+}
+
+pub fn normalized_geometry(board: &Board) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("geom/v1|{}|{}|{}\n", board.width, board.height, board.layer_count));
+    for p in &board.pads {
+        s.push_str(&format!(
+            "PAD|{}|{}|{}|{}|{}|{}|{}\n",
+            board.comp_ref(p.comp),
+            p.pin,
+            board.net_name(p.net),
+            p.layer_mask,
+            p.drill,
+            p.shape.shape_key(),
+            p.vmax_mv
+        ));
+    }
+    for t in &board.traces {
+        s.push_str(&format!("TR|{}|{}|{}|{}|{}|{}\n", board.net_name(Some(t.net)), t.layer.name(), t.a.x, t.a.y, t.b.x, t.b.y));
+        s.push_str(&format!("TRW|{}\n", t.width));
+    }
+    for v in &board.vias {
+        s.push_str(&format!("VIA|{}|{}|{}|{}|{}\n", board.net_name(Some(v.net)), v.at.x, v.at.y, v.drill, v.dia));
+    }
+    for p in &board.pours {
+        s.push_str(&format!("POUR|{}|{}|{}|{}|{}|{}\n", board.net_name(Some(p.net)), p.layer.name(), p.min.x, p.min.y, p.max.x, p.max.y));
+    }
+    for h in &board.holes {
+        s.push_str(&format!("HOLE|{}|{}|{}\n", h.at.x, h.at.y, h.drill));
+    }
+    for sk in &board.silk {
+        s.push_str(&format!("SILK|{}|{}|{}|{}|{}|{}\n", sk.side.name(), sk.a.x, sk.a.y, sk.b.x, sk.b.y, sk.width));
+    }
+    s
+}
+
+pub fn normalized_fab(fab: &FabProfile) -> String {
+    format!(
+        "fab/v1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        fab.name,
+        fab.layers_max,
+        fab.min_trace_nm,
+        fab.min_clearance_nm,
+        fab.min_drill_nm,
+        fab.min_annular_ring_nm,
+        fab.min_hole_to_hole_nm,
+        fab.edge_clearance_nm,
+        fab.silk_edge_clearance_nm,
+        fab.silk_min_width_nm,
+        fab.mask_expansion_nm,
+        fab.copper_oz_x100,
+        fab.thickness_mm_x100,
+        fab.via_drill_nm,
+        fab.via_dia_nm,
+        fab.default_trace_nm,
+        fab.default_power_trace_nm
+    )
+}
+
+fn shape_key(s: &Shape) -> String {
+    match s {
+        Shape::Circle { c, r } => format!("C,{},{},{}", c.x, c.y, r),
+        Shape::Capsule { a, b, r } => format!("K,{},{},{},{},{}", a.x, a.y, b.x, b.y, r),
+        Shape::Rect { c, hw, hh, r } => format!("R,{},{},{},{},{}", c.x, c.y, hw, hh, r),
+        Shape::Poly { pts } => {
+            let mut out = String::from("P");
+            for p in pts {
+                out.push_str(&format!(",{},{}", p.x, p.y));
+            }
+            out
+        }
+    }
+}
+
+trait ShapeKey {
+    fn shape_key(&self) -> String;
+}
+
+impl ShapeKey for Shape {
+    fn shape_key(&self) -> String {
+        shape_key(self)
+    }
+}
+
+pub fn build_cert(board: &Board, report: &Report, kernel_checks: u64, kernel_failed: u64, _elapsed_ms_x100: i64) -> String {
+    let sng_hash = sha256_hex(normalized_sng(&board.sng).as_bytes());
+    let geom_hash = sha256_hex(normalized_geometry(board).as_bytes());
+    let fab_hash = sha256_hex(normalized_fab(&board.fab).as_bytes());
+    let mut th_text = String::new();
+    for t in &report.theorems {
+        th_text.push_str(&format!("{}|{}|{}|{}\n", t.id, t.status, t.obligations, t.violations));
+    }
+    let th_hash = sha256_hex(th_text.as_bytes());
+    let mut th_json: Vec<Json> = Vec::new();
+    for t in &report.theorems {
+        th_json.push(Json::obj(vec![
+            ("id", Json::s(&t.id)),
+            ("title", Json::s(&t.title)),
+            ("status", Json::s(&t.status)),
+            ("obligations", Json::i(t.obligations as i64)),
+            ("violations", Json::i(t.violations as i64)),
+            ("method", Json::s(&t.method)),
+        ]));
+    }
+    let counts = Json::obj(vec![
+        ("components", Json::i(board.metrics.components as i64)),
+        ("pads", Json::i(board.metrics.pads as i64)),
+        ("nets", Json::i(board.metrics.nets as i64)),
+        ("traces", Json::i(board.metrics.traces as i64)),
+        ("vias", Json::i(board.metrics.vias as i64)),
+        ("pours", Json::i(board.metrics.pours as i64)),
+        ("holes", Json::i(board.metrics.holes as i64)),
+        ("copper_primitives", Json::i(board.metrics.copper_primitives as i64)),
+    ]);
+    let metrics = Json::obj(vec![
+        ("board_area_mm2", Json::n(board.metrics.board_area_mm2_x100 as f64 / 100.0)),
+        ("total_trace_length_mm", Json::n(board.metrics.total_trace_len_nm as f64 / 1_000_000.0)),
+        ("min_clearance_um", Json::n(board.metrics.min_clearance_nm as f64 / 1000.0)),
+        ("min_ampacity_margin_pct", Json::i(board.metrics.min_ampacity_margin_pct)),
+        ("drc_pairs_checked", Json::i(board.metrics.drc_pairs_checked as i64)),
+    ]);
+    let root = Json::obj(vec![
+        ("schema", Json::s(SCHEMA_CERT)),
+        ("tool", Json::s(&format!("veriboard {}", VERSION))),
+        ("board", Json::s(&board.name)),
+        ("title", Json::s(&board.title)),
+        ("kind", Json::s(if board.kind == SngKind::Block { "block" } else { "board" })),
+        ("fab", Json::s(&board.fab.name)),
+        ("result", Json::s(if report.ok { "PROVED" } else { "FAILED" })),
+        ("violations", Json::i(report.error_count() as i64)),
+        ("hashes", Json::obj(vec![
+            ("sng", Json::s(&format!("sha256:{}", sng_hash))),
+            ("geometry", Json::s(&format!("sha256:{}", geom_hash))),
+            ("fab_profile", Json::s(&format!("sha256:{}", fab_hash))),
+            ("theorems", Json::s(&format!("sha256:{}", th_hash))),
+        ])),
+        ("theorems", Json::Arr(th_json)),
+        ("counts", counts),
+        ("metrics", metrics),
+        ("kernel", Json::obj(vec![
+            ("track_a", Json::s("rustc (contracts stripped by compat.py)")),
+            ("track_b", Json::s("Rattle + AnTT (kernel/*_proved targets)")),
+            ("selfcheck_checks", Json::i(kernel_checks as i64)),
+            ("selfcheck_failed", Json::i(kernel_failed as i64)),
+        ])),
+    ]);
+    to_string_pretty(&root)
+}

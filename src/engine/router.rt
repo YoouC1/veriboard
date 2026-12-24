@@ -1,0 +1,1256 @@
+//! Deterministic grid A* router (Manhattan, 2 or 4 copper layers, through vias).
+//!
+//! Routing grid: 0.25 mm.  For each net the router builds a clearance-aware
+//! blocked map from the exact integer geometry of every other-net primitive
+//! (`core_dist_sq < (w/2 + clearance + r_prim)^2`), then connects the net's
+//! pads with an MST order using A* (4-neighbour steps + through-via moves).
+//! Pour nets only need a via to the pour layer; the pour itself is generated
+//! afterwards by `pour.rs`.  Every committed trace is re-checked exactly by
+//! the DRC sweep in `verify.rs`.
+
+use crate::kernel::dsu::Dsu;
+use crate::kernel::geom::{core_dist_sq, dist_sq, point_seg_dist_sq, pt, shape_intersects, shape_radius, Point, Shape};
+use crate::kernel::ipc2221::ipc2221_min_width_nm;
+use crate::model::*;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use super::layout::rebuild_copper;
+
+pub const GRID_NM: i64 = 250_000;
+const STEP_COST: u32 = 10;
+const MAX_EXPANSIONS: u32 = 800_000;
+
+#[derive(Clone)]
+pub struct RouterParams {
+    pub via_cost: u32,
+    pub layer_bias_bottom: bool,
+    pub width_scale_pct: i64,
+    pub jitter_nm: i64,
+    pub seed: u64,
+}
+
+impl RouterParams {
+    pub fn default_params() -> RouterParams {
+        RouterParams { via_cost: 60, layer_bias_bottom: false, width_scale_pct: 100, jitter_nm: 0, seed: 1 }
+    }
+}
+
+struct Grid {
+    nx: usize,
+    ny: usize,
+    nl: usize,
+    layers: Vec<Layer>,
+    width: i64,
+    height: i64,
+    edge: i64,
+    clearance: i64,
+    via_drill: i64,
+    via_dia: i64,
+    min_hole_gap: i64,
+}
+
+impl Grid {
+    fn new(board: &Board) -> Grid {
+        let layers = board.copper_layers();
+        let nx = (board.width / GRID_NM) as usize + 1;
+        let ny = (board.height / GRID_NM) as usize + 1;
+        Grid {
+            nx,
+            ny,
+            nl: layers.len(),
+            layers,
+            width: board.width,
+            height: board.height,
+            edge: board.fab.edge_clearance_nm,
+            clearance: board.fab.min_clearance_nm,
+            via_drill: board.fab.via_drill_nm,
+            via_dia: board.fab.via_dia_nm,
+            min_hole_gap: board.fab.min_hole_to_hole_nm,
+        }
+    }
+    fn cell(&self, ix: usize, iy: usize) -> Point {
+        pt(ix as i64 * GRID_NM, iy as i64 * GRID_NM)
+    }
+    fn idx(&self, l: usize, ix: usize, iy: usize) -> usize {
+        (l * self.ny + iy) * self.nx + ix
+    }
+    fn decode(&self, s: usize) -> (usize, usize, usize) {
+        let per = self.nx * self.ny;
+        let l = s / per;
+        let rem = s % per;
+        (l, rem % self.nx, rem / self.nx)
+    }
+    fn layer_idx(&self, l: Layer) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.layers.len() {
+            if self.layers[i] == l {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    fn total(&self) -> usize {
+        self.nl * self.nx * self.ny
+    }
+    fn nearest_cell(&self, p: Point) -> (usize, usize) {
+        let ix = ((p.x + GRID_NM / 2) / GRID_NM).max(0).min(self.nx as i64 - 1) as usize;
+        let iy = ((p.y + GRID_NM / 2) / GRID_NM).max(0).min(self.ny as i64 - 1) as usize;
+        (ix, iy)
+    }
+}
+
+struct Blocked {
+    blocked: Vec<bool>,
+    via_ok: Vec<bool>,
+}
+
+fn net_width(board: &Board, net_idx: usize, params: &RouterParams) -> i64 {
+    let net = &board.nets[net_idx];
+    let mut w = net.route_width_nm.unwrap_or_else(|| {
+        if net.kind.is_power() {
+            board.fab.default_power_trace_nm
+        } else {
+            board.fab.default_trace_nm
+        }
+    });
+    if net.kind.is_power() {
+        let req = ipc2221_min_width_nm(
+            net.kind.max_current_ma().max(1),
+            net.kind.delta_t_c().max(1),
+            board.fab.copper_oz_x100,
+            board.layer_count >= 4,
+        );
+        if req > w {
+            w = req;
+        }
+    }
+    if params.width_scale_pct > 100 {
+        w = w * params.width_scale_pct / 100;
+    }
+    // round up to 0.05 mm
+    let step = 50_000i64;
+    w = ((w + step - 1) / step) * step;
+    if w < board.fab.min_trace_nm {
+        w = board.fab.min_trace_nm;
+    }
+    w
+}
+
+fn mark_circle(blocked: &mut [bool], grid: &Grid, l: usize, center: Point, radius: i64) {
+    if radius <= 0 {
+        return;
+    }
+    let r2 = radius as i128 * radius as i128;
+    let min_ix = ((center.x - radius) / GRID_NM).max(0) as usize;
+    let max_ix = (((center.x + radius) / GRID_NM) + 1).min(grid.nx as i64 - 1) as usize;
+    let min_iy = ((center.y - radius) / GRID_NM).max(0) as usize;
+    let max_iy = (((center.y + radius) / GRID_NM) + 1).min(grid.ny as i64 - 1) as usize;
+    let mut iy = min_iy;
+    while iy <= max_iy {
+        let mut ix = min_ix;
+        while ix <= max_ix {
+            let c = grid.cell(ix, iy);
+            if dist_sq(c, center) < r2 {
+                let idx = grid.idx(l, ix, iy);
+                if idx < blocked.len() {
+                    blocked[idx] = true;
+                }
+            }
+            ix += 1;
+        }
+        iy += 1;
+    }
+}
+
+fn build_blocked(board: &Board, grid: &Grid, net_idx: usize, width: i64) -> Blocked {
+    let total = grid.total();
+    let mut blocked = vec![false; total];
+    let mut via_ok = vec![true; grid.nx * grid.ny];
+    let half_w = width / 2;
+    // board edge
+    let mut l = 0usize;
+    while l < grid.nl {
+        let mut iy = 0usize;
+        while iy < grid.ny {
+            let mut ix = 0usize;
+            while ix < grid.nx {
+                let c = grid.cell(ix, iy);
+                if c.x < grid.edge + half_w || c.x > grid.width - grid.edge - half_w || c.y < grid.edge + half_w || c.y > grid.height - grid.edge - half_w {
+                    blocked[grid.idx(l, ix, iy)] = true;
+                }
+                ix += 1;
+            }
+            iy += 1;
+        }
+        l += 1;
+    }
+    let via_r = grid.via_dia / 2;
+    let mut iy = 0usize;
+    while iy < grid.ny {
+        let mut ix = 0usize;
+        while ix < grid.nx {
+            let c = grid.cell(ix, iy);
+            if c.x < grid.edge + via_r || c.x > grid.width - grid.edge - via_r || c.y < grid.edge + via_r || c.y > grid.height - grid.edge - via_r {
+                via_ok[iy * grid.nx + ix] = false;
+            }
+            ix += 1;
+        }
+        iy += 1;
+    }
+    // other-net copper
+    for c in &board.copper {
+        if c.net == Some(net_idx) {
+            continue;
+        }
+        let r_prim = shape_radius(&c.shape);
+        let thr = half_w + grid.clearance + r_prim;
+        let thr2 = thr as i128 * thr as i128;
+        let min_ix = ((c.aabb.min_x - thr) / GRID_NM).max(0) as usize;
+        let max_ix = (((c.aabb.max_x + thr) / GRID_NM) + 1).min(grid.nx as i64 - 1) as usize;
+        let min_iy = ((c.aabb.min_y - thr) / GRID_NM).max(0) as usize;
+        let max_iy = (((c.aabb.max_y + thr) / GRID_NM) + 1).min(grid.ny as i64 - 1) as usize;
+        let mut l = 0usize;
+        while l < grid.nl {
+            if (c.layer_mask & grid.layers[l].bit()) != 0 {
+                let mut iy = min_iy;
+                while iy <= max_iy {
+                    let mut ix = min_ix;
+                    while ix <= max_ix {
+                        let p = grid.cell(ix, iy);
+                        if core_dist_sq(&Shape::Circle { c: p, r: 0 }, &c.shape) < thr2 {
+                            blocked[grid.idx(l, ix, iy)] = true;
+                        }
+                        ix += 1;
+                    }
+                    iy += 1;
+                }
+            }
+            l += 1;
+        }
+        // via clearance against this primitive (all layers it occupies)
+        let thr_v = via_r + grid.clearance + r_prim;
+        let thr_v2 = thr_v as i128 * thr_v as i128;
+        let vmin_ix = ((c.aabb.min_x - thr_v) / GRID_NM).max(0) as usize;
+        let vmax_ix = (((c.aabb.max_x + thr_v) / GRID_NM) + 1).min(grid.nx as i64 - 1) as usize;
+        let vmin_iy = ((c.aabb.min_y - thr_v) / GRID_NM).max(0) as usize;
+        let vmax_iy = (((c.aabb.max_y + thr_v) / GRID_NM) + 1).min(grid.ny as i64 - 1) as usize;
+        let mut iy = vmin_iy;
+        while iy <= vmax_iy {
+            let mut ix = vmin_ix;
+            while ix <= vmax_ix {
+                let p = grid.cell(ix, iy);
+                if core_dist_sq(&Shape::Circle { c: p, r: 0 }, &c.shape) < thr_v2 {
+                    via_ok[iy * grid.nx + ix] = false;
+                }
+                ix += 1;
+            }
+            iy += 1;
+        }
+    }
+    // hole-to-hole spacing for vias
+    let mut drills: Vec<(Point, i64)> = Vec::new();
+    for p in &board.pads {
+        if p.drill > 0 {
+            let c = match &p.shape {
+                Shape::Circle { c, .. } => *c,
+                Shape::Rect { c, .. } => *c,
+                Shape::Capsule { a, b, .. } => pt((a.x + b.x) / 2, (a.y + b.y) / 2),
+                Shape::Poly { pts } => {
+                    if pts.is_empty() {
+                        pt(0, 0)
+                    } else {
+                        pts[0]
+                    }
+                }
+            };
+            drills.push((c, p.drill));
+        }
+    }
+    for v in &board.vias {
+        drills.push((v.at, v.drill));
+    }
+    for h in &board.holes {
+        drills.push((h.at, h.drill));
+    }
+    for (c, d) in &drills {
+        let need = (grid.via_drill + *d) / 2 + grid.min_hole_gap;
+        let need2 = need as i128 * need as i128;
+        let min_ix = ((c.x - need) / GRID_NM).max(0) as usize;
+        let max_ix = (((c.x + need) / GRID_NM) + 1).min(grid.nx as i64 - 1) as usize;
+        let min_iy = ((c.y - need) / GRID_NM).max(0) as usize;
+        let max_iy = (((c.y + need) / GRID_NM) + 1).min(grid.ny as i64 - 1) as usize;
+        let mut iy = min_iy;
+        while iy <= max_iy {
+            let mut ix = min_ix;
+            while ix <= max_ix {
+                let p = grid.cell(ix, iy);
+                if dist_sq(p, *c) < need2 {
+                    via_ok[iy * grid.nx + ix] = false;
+                }
+                ix += 1;
+            }
+            iy += 1;
+        }
+    }
+    Blocked { blocked, via_ok }
+}
+
+/// Candidate access states for a pad (nearest unblocked grid nodes on each layer the pad occupies).
+fn access_states(board: &Board, grid: &Grid, blocked: &Blocked, pad_idx: usize) -> Vec<usize> {
+    let pad = match board.pads.get(pad_idx) {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+    let center = match &pad.shape {
+        Shape::Circle { c, .. } => *c,
+        Shape::Rect { c, .. } => *c,
+        Shape::Capsule { a, b, .. } => pt((a.x + b.x) / 2, (a.y + b.y) / 2),
+        Shape::Poly { pts } => {
+            if pts.is_empty() {
+                pt(0, 0)
+            } else {
+                pts[0]
+            }
+        }
+    };
+    let (ix0, iy0) = grid.nearest_cell(center);
+    let mut cands: Vec<(i128, usize, usize)> = Vec::new();
+    let mut dy: i64 = -1;
+    while dy <= 1 {
+        let mut dx: i64 = -1;
+        while dx <= 1 {
+            let ix = ix0 as i64 + dx;
+            let iy = iy0 as i64 + dy;
+            if ix >= 0 && iy >= 0 && (ix as usize) < grid.nx && (iy as usize) < grid.ny {
+                let c = grid.cell(ix as usize, iy as usize);
+                let d = dist_sq(c, center);
+                // access node must be within 0.2 mm of the pad centre
+                if d <= (200_000i64 * 200_000i64) as i128 {
+                    cands.push((d, ix as usize, iy as usize));
+                }
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    sort_by(&mut cands, |a, b| a.cmp(b));
+    let mut out: Vec<usize> = Vec::new();
+    for (_, ix, iy) in cands {
+        let mut l = 0usize;
+        while l < grid.nl {
+            if (pad.layer_mask & grid.layers[l].bit()) != 0 {
+                let s = grid.idx(l, ix, iy);
+                if !blocked.blocked[s] {
+                    out.push(s);
+                }
+            }
+            l += 1;
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+fn pad_center(board: &Board, pad_idx: usize) -> Point {
+    match board.pads.get(pad_idx) {
+        Some(p) => match &p.shape {
+            Shape::Circle { c, .. } => *c,
+            Shape::Rect { c, .. } => *c,
+            Shape::Capsule { a, b, .. } => pt((a.x + b.x) / 2, (a.y + b.y) / 2),
+            Shape::Poly { pts } => {
+                if pts.is_empty() {
+                    pt(0, 0)
+                } else {
+                    pts[0]
+                }
+            }
+        },
+        None => pt(0, 0),
+    }
+}
+
+enum Goal<'a> {
+    Mask(&'a [bool]),
+    Layer(usize),
+    States(&'a [usize]),
+}
+
+fn is_goal(s: usize, goal: &Goal, grid: &Grid) -> bool {
+    match goal {
+        Goal::Mask(m) => m.get(s).copied().unwrap_or(false),
+        Goal::Layer(l) => grid.decode(s).0 == *l,
+        Goal::States(st) => st.iter().any(|x| *x == s),
+    }
+}
+
+fn heuristic(s: usize, goal: &Goal, grid: &Grid) -> u32 {
+    let (_, ix, iy) = grid.decode(s);
+    match goal {
+        Goal::States(st) => {
+            let mut best = u32::MAX;
+            for &t in st.iter() {
+                let (_, tx, ty) = grid.decode(t);
+                let d = (ix as i64 - tx as i64).abs() + (iy as i64 - ty as i64).abs();
+                let v = (d as u32).saturating_mul(STEP_COST);
+                if v < best {
+                    best = v;
+                }
+            }
+            if best == u32::MAX {
+                0
+            } else {
+                best
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn astar(grid: &Grid, blocked: &Blocked, starts: &[usize], goal: &Goal, via_cost: u32, layer_cost: &[u32]) -> Option<Vec<usize>> {
+    let total = grid.total();
+    if total == 0 || starts.is_empty() {
+        return None;
+    }
+    let mut g = vec![u32::MAX; total];
+    let mut parent = vec![u32::MAX; total];
+    let mut closed = vec![false; total];
+    let mut heap: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
+    for &s in starts {
+        if s < total && !blocked.blocked[s] {
+            g[s] = 0;
+            let h = heuristic(s, goal, grid);
+            heap.push(Reverse((h, s as u32)));
+        }
+    }
+    let mut expansions: u32 = 0;
+    while let Some(Reverse((_f, su))) = heap.pop() {
+        let s = su as usize;
+        if s >= total || closed[s] {
+            continue;
+        }
+        closed[s] = true;
+        if is_goal(s, goal, grid) {
+            // reconstruct
+            let mut path: Vec<usize> = Vec::new();
+            let mut cur = s;
+            let mut guard = 0usize;
+            loop {
+                path.push(cur);
+                let p = parent[cur];
+                if p == u32::MAX || guard > total {
+                    break;
+                }
+                cur = p as usize;
+                guard += 1;
+            }
+            path.reverse();
+            return Some(path);
+        }
+        expansions += 1;
+        if expansions > MAX_EXPANSIONS {
+            return None;
+        }
+        let (l, ix, iy) = grid.decode(s);
+        let gs = g[s];
+        // 4 neighbours
+        let dirs: [(i64, i64); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        let step = if l < layer_cost.len() { layer_cost[l] } else { STEP_COST };
+        let mut k = 0usize;
+        while k < 4 {
+            let nx = ix as i64 + dirs[k].0;
+            let ny = iy as i64 + dirs[k].1;
+            if nx >= 0 && ny >= 0 && (nx as usize) < grid.nx && (ny as usize) < grid.ny {
+                let ns = grid.idx(l, nx as usize, ny as usize);
+                if !blocked.blocked[ns] && !closed[ns] {
+                    let ng = gs.saturating_add(step);
+                    if ng < g[ns] {
+                        g[ns] = ng;
+                        parent[ns] = s as u32;
+                        let h = heuristic(ns, goal, grid);
+                        heap.push(Reverse((ng.saturating_add(h), ns as u32)));
+                    }
+                }
+            }
+            k += 1;
+        }
+        // via moves
+        if blocked.via_ok[iy * grid.nx + ix] {
+            let mut l2 = 0usize;
+            while l2 < grid.nl {
+                if l2 != l {
+                    let ns = grid.idx(l2, ix, iy);
+                    if !blocked.blocked[ns] && !closed[ns] {
+                        let ng = gs.saturating_add(via_cost);
+                        if ng < g[ns] {
+                            g[ns] = ng;
+                            parent[ns] = s as u32;
+                            let h = heuristic(ns, goal, grid);
+                            heap.push(Reverse((ng.saturating_add(h), ns as u32)));
+                        }
+                    }
+                }
+                l2 += 1;
+            }
+        }
+    }
+    None
+}
+
+fn flush_run(board: &mut Board, grid: &Grid, net_idx: usize, width: i64, s0: usize, s1: usize) {
+    if s0 == s1 {
+        return;
+    }
+    let (l, ix0, iy0) = grid.decode(s0);
+    let (_, ix1, iy1) = grid.decode(s1);
+    let a = grid.cell(ix0, iy0);
+    let b = grid.cell(ix1, iy1);
+    if a.x == b.x && a.y == b.y {
+        return;
+    }
+    board.traces.push(Trace { net: net_idx, layer: grid.layers[l], a, b, width, span: None, explicit: false });
+}
+
+fn commit_path(
+    board: &mut Board,
+    grid: &Grid,
+    net_idx: usize,
+    width: i64,
+    path: &[usize],
+    start_center: Option<Point>,
+    end_center: Option<Point>,
+    tree: &mut [bool],
+) {
+    if path.is_empty() {
+        return;
+    }
+    for &s in path {
+        if s < tree.len() {
+            tree[s] = true;
+        }
+    }
+    let mut run_start = path[0];
+    let mut prev_dir: Option<(i64, i64)> = None;
+    let mut i = 1usize;
+    while i < path.len() {
+        let (l0, x0, y0) = grid.decode(path[i - 1]);
+        let (l1, x1, y1) = grid.decode(path[i]);
+        if l1 != l0 {
+            flush_run(board, grid, net_idx, width, run_start, path[i - 1]);
+            // via at the layer-change cell
+            let c = grid.cell(x0, y0);
+            board.vias.push(Via { net: net_idx, at: c, drill: board.fab.via_drill_nm, dia: board.fab.via_dia_nm, span: None });
+            run_start = path[i];
+            prev_dir = None;
+        } else {
+            let dir = (x1 as i64 - x0 as i64, y1 as i64 - y0 as i64);
+            if let Some(pd) = prev_dir {
+                if pd != dir {
+                    flush_run(board, grid, net_idx, width, run_start, path[i - 1]);
+                    run_start = path[i - 1];
+                }
+            }
+            prev_dir = Some(dir);
+        }
+        i += 1;
+    }
+    flush_run(board, grid, net_idx, width, run_start, path[path.len() - 1]);
+    // pad stubs
+    let (l0, x0, y0) = grid.decode(path[0]);
+    if let Some(p) = start_center {
+        let c = grid.cell(x0, y0);
+        if p.x != c.x || p.y != c.y {
+            board.traces.push(Trace { net: net_idx, layer: grid.layers[l0], a: p, b: c, width, span: None, explicit: false });
+        }
+    }
+    let last = path[path.len() - 1];
+    let (l1, x1, y1) = grid.decode(last);
+    if let Some(p) = end_center {
+        let c = grid.cell(x1, y1);
+        if p.x != c.x || p.y != c.y {
+            board.traces.push(Trace { net: net_idx, layer: grid.layers[l1], a: c, b: p, width, span: None, explicit: false });
+        }
+    }
+}
+
+fn pad_indices_for_net(board: &Board, net_idx: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < board.pads.len() {
+        let p = &board.pads[i];
+        if p.net == Some(net_idx) && !p.mech {
+            out.push(i);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn find_pad_for_pin(board: &Board, comp: &str, pin: &str) -> Option<usize> {
+    let mut ci: Option<usize> = None;
+    let mut i = 0usize;
+    while i < board.comps.len() {
+        if board.comps[i].refdes == comp {
+            ci = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let ci = ci?;
+    let c = &board.comps[ci];
+    for p in &c.pins {
+        if p.name == pin {
+            return p.pads.first().copied();
+        }
+    }
+    None
+}
+
+fn route_explicit(
+    board: &mut Board,
+    grid: &Grid,
+    net_idx: usize,
+    width: i64,
+    blocked: &Blocked,
+    route: &SngRoute,
+    tree: &mut [bool],
+    params: &RouterParams,
+) -> bool {
+    let (from_c, from_p) = match &route.from {
+        Some(v) => v.clone(),
+        None => return true,
+    };
+    let (to_c, to_p) = match &route.to {
+        Some(v) => v.clone(),
+        None => return true,
+    };
+    let from_pad = match find_pad_for_pin(board, &from_c, &from_p) {
+        Some(p) => p,
+        None => return false,
+    };
+    let to_pad = match find_pad_for_pin(board, &to_c, &to_p) {
+        Some(p) => p,
+        None => return false,
+    };
+    let mut legs: Vec<(Point, Option<usize>, bool)> = Vec::new(); // (target point, target pad, is_final)
+    for w in &route.through {
+        legs.push((*w, None, false));
+    }
+    legs.push((pad_center(board, to_pad), Some(to_pad), true));
+    let mut cur_center = pad_center(board, from_pad);
+    let mut cur_states = access_states(board, grid, blocked, from_pad);
+    if cur_states.is_empty() {
+        return false;
+    }
+    for (target, target_pad, is_final) in legs {
+        if std::env::var("VB_DEBUG_ROUTE").is_ok() {
+            eprintln!("explicit net {} leg to ({},{}) pad {:?}", board.nets[net_idx].name, target.x, target.y, target_pad);
+        }
+        let goal_states: Vec<usize> = if let Some(tp) = target_pad {
+            access_states(board, grid, blocked, tp)
+        } else {
+            let (ix, iy) = grid.nearest_cell(target);
+            let mut v: Vec<usize> = Vec::new();
+            let mut l = 0usize;
+            while l < grid.nl {
+                let s = grid.idx(l, ix, iy);
+                if !blocked.blocked[s] {
+                    v.push(s);
+                }
+                l += 1;
+            }
+            v
+        };
+        if goal_states.is_empty() {
+            if std::env::var("VB_DEBUG_ROUTE").is_ok() { eprintln!("  empty goal states"); }
+            return false;
+        }
+        let goal = Goal::States(&goal_states);
+        let lc = layer_costs(board, grid, net_idx, params);
+        match astar(grid, blocked, &cur_states, &goal, params.via_cost, &lc) {
+            Some(path) => {
+                let end_center = if is_final { Some(target) } else { None };
+                commit_path(board, grid, net_idx, width, &path, Some(cur_center), end_center, tree);
+                cur_center = target;
+                // continue from the layer the path actually arrived on
+                cur_states = match path.last() {
+                    Some(&s) => vec![s],
+                    None => goal_states,
+                };
+            }
+            None => {
+                if std::env::var("VB_DEBUG_ROUTE").is_ok() { eprintln!("  astar failed"); }
+                return false;
+            }
+        }
+    }
+    true
+}
+
+
+/// Mark grid cells already covered by this net's existing traces and vias
+/// (for example the flattened routing of an imported block) so the router
+/// only adds the connections that are still missing.
+fn seed_existing(board: &Board, grid: &Grid, net_idx: usize, tree: &mut [bool]) {
+    for t in &board.traces {
+        if t.net != net_idx {
+            continue;
+        }
+        let li = match grid.layer_idx(t.layer) {
+            Some(l) => l,
+            None => continue,
+        };
+        let r = t.width / 2 + GRID_NM / 2;
+        let r2 = r as i128 * r as i128;
+        let min_x = t.a.x.min(t.b.x) - r;
+        let max_x = t.a.x.max(t.b.x) + r;
+        let min_y = t.a.y.min(t.b.y) - r;
+        let max_y = t.a.y.max(t.b.y) + r;
+        let ix0 = (min_x / GRID_NM).max(0) as usize;
+        let ix1 = ((max_x / GRID_NM) as usize).min(grid.nx - 1);
+        let iy0 = (min_y / GRID_NM).max(0) as usize;
+        let iy1 = ((max_y / GRID_NM) as usize).min(grid.ny - 1);
+        let mut iy = iy0;
+        while iy <= iy1 {
+            let mut ix = ix0;
+            while ix <= ix1 {
+                let c = grid.cell(ix, iy);
+                if point_seg_dist_sq(c, t.a, t.b) <= r2 {
+                    let s = grid.idx(li, ix, iy);
+                    if s < tree.len() {
+                        tree[s] = true;
+                    }
+                }
+                ix += 1;
+            }
+            iy += 1;
+        }
+    }
+    for v in &board.vias {
+        if v.net != net_idx {
+            continue;
+        }
+        let r = v.dia / 2 + GRID_NM / 2;
+        let r2 = r as i128 * r as i128;
+        let ix0 = ((v.at.x - r) / GRID_NM).max(0) as usize;
+        let ix1 = (((v.at.x + r) / GRID_NM) as usize).min(grid.nx - 1);
+        let iy0 = ((v.at.y - r) / GRID_NM).max(0) as usize;
+        let iy1 = (((v.at.y + r) / GRID_NM) as usize).min(grid.ny - 1);
+        let mut iy = iy0;
+        while iy <= iy1 {
+            let mut ix = ix0;
+            while ix <= ix1 {
+                let c = grid.cell(ix, iy);
+                if dist_sq(c, v.at) <= r2 {
+                    let mut l = 0usize;
+                    while l < grid.nl {
+                        let s = grid.idx(l, ix, iy);
+                        if s < tree.len() {
+                            tree[s] = true;
+                        }
+                        l += 1;
+                    }
+                }
+                ix += 1;
+            }
+            iy += 1;
+        }
+    }
+}
+
+fn layer_costs(board: &Board, grid: &Grid, net_idx: usize, params: &RouterParams) -> Vec<u32> {
+    let mut costs = vec![STEP_COST; grid.nl];
+    let is_pour_net = board.nets[net_idx].pour_layer.is_some();
+    let mut l = 0usize;
+    while l < grid.nl {
+        let layer = grid.layers[l];
+        let mut pour_here = false;
+        let mut i = 0usize;
+        while i < board.nets.len() {
+            if i != net_idx && board.nets[i].pour_layer == Some(layer) {
+                pour_here = true;
+                break;
+            }
+            i += 1;
+        }
+        if pour_here && !is_pour_net {
+            costs[l] = STEP_COST * 4;
+        }
+        if params.layer_bias_bottom && l == 0 {
+            costs[l] += 2;
+        }
+        l += 1;
+    }
+    costs
+}
+
+fn net_components(board: &Board, net_idx: usize) -> Vec<usize> {
+    let n = board.copper.len();
+    let mut dsu = Dsu::new(n);
+    let mut idxs: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if board.copper[i].net == Some(net_idx) {
+            idxs.push(i);
+        }
+        i += 1;
+    }
+    let mut a = 0usize;
+    while a < idxs.len() {
+        let mut b = a + 1;
+        while b < idxs.len() {
+            let ca = &board.copper[idxs[a]];
+            let cb = &board.copper[idxs[b]];
+            if (ca.layer_mask & cb.layer_mask) != 0 && shape_intersects(&ca.shape, &cb.shape) {
+                dsu.union(idxs[a], idxs[b]);
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    let mut comp = vec![usize::MAX; n];
+    for &i in &idxs {
+        comp[i] = dsu.find(i);
+    }
+    comp
+}
+
+fn route_net(board: &mut Board, grid: &Grid, net_idx: usize, params: &RouterParams) {
+    let pads = pad_indices_for_net(board, net_idx);
+    if pads.len() < 2 {
+        return;
+    }
+    let width = net_width(board, net_idx, params);
+    let blocked = build_blocked(board, grid, net_idx, width);
+    let lc = layer_costs(board, grid, net_idx, params);
+    let total = grid.total();
+    let mut tree = vec![false; total];
+    let pour_layer = board.nets[net_idx].pour_layer;
+
+    // explicit routes first
+    let routes: Vec<SngRoute> = board.sng.routes.iter().filter(|r| r.net == board.nets[net_idx].name && r.from.is_some()).cloned().collect();
+    for r in &routes {
+        let _ = route_explicit(board, grid, net_idx, width, &blocked, r, &mut tree, params);
+    }
+    if !routes.is_empty() {
+        rebuild_copper(board);
+    }
+
+    // connected components of the copper that already exists for this net
+    // (flattened block routing, explicit traces and vias)
+    let comp = net_components(board, net_idx);
+
+    if let Some(pl) = pour_layer {
+        if let Some(pl_idx) = grid.layer_idx(pl) {
+            let mut done: Vec<usize> = Vec::new();
+            for &pi in &pads {
+                let pad = &board.pads[pi];
+                if (pad.layer_mask & pl.bit()) != 0 {
+                    // already on the pour layer: the pour tiles will overlap the pad
+                    continue;
+                }
+                let root = comp[pi];
+                if done.contains(&root) {
+                    continue;
+                }
+                let mut touches = false;
+                let mut j = 0usize;
+                while j < board.copper.len() {
+                    if comp[j] == root && j != pi && (board.copper[j].layer_mask & pl.bit()) != 0 {
+                        touches = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if touches {
+                    done.push(root);
+                    continue;
+                }
+                let starts = access_states(board, grid, &blocked, pi);
+                if starts.is_empty() {
+                    board.route_failures.push(RouteFailure {
+                        net: board.nets[net_idx].name.clone(),
+                        pin: board.pads[pi].pin.clone(),
+                        at: pad_center(board, pi),
+                        span: board.pads[pi].span.clone(),
+                    });
+                    continue;
+                }
+                let goal = Goal::Layer(pl_idx);
+                match astar(grid, &blocked, &starts, &goal, params.via_cost, &lc) {
+                    Some(path) => {
+                        commit_path(board, grid, net_idx, width, &path, Some(pad_center(board, pi)), None, &mut tree);
+                        done.push(root);
+                    }
+                    None => {
+                        board.route_failures.push(RouteFailure {
+                            net: board.nets[net_idx].name.clone(),
+                            pin: board.pads[pi].pin.clone(),
+                            at: pad_center(board, pi),
+                            span: board.pads[pi].span.clone(),
+                        });
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // normal net: group pads by existing copper component, then MST over components
+    let n = pads.len();
+    let mut comp_ids: Vec<usize> = Vec::new();
+    let mut pad_comp: Vec<usize> = vec![0; n];
+    let mut i = 0usize;
+    while i < n {
+        let r = comp[pads[i]];
+        let mut k = 0usize;
+        while k < comp_ids.len() && comp_ids[k] != r {
+            k += 1;
+        }
+        if k == comp_ids.len() {
+            comp_ids.push(r);
+        }
+        pad_comp[i] = k;
+        i += 1;
+    }
+    let nc = comp_ids.len();
+    // start from the component with the most pads (ties: lowest pad index)
+    let mut start_c = 0usize;
+    let mut best_cnt = 0usize;
+    let mut c = 0usize;
+    while c < nc {
+        let mut cnt = 0usize;
+        let mut j = 0usize;
+        while j < n {
+            if pad_comp[j] == c {
+                cnt += 1;
+            }
+            j += 1;
+        }
+        if cnt > best_cnt {
+            best_cnt = cnt;
+            start_c = c;
+        }
+        c += 1;
+    }
+    let mut in_tree = vec![false; nc];
+    in_tree[start_c] = true;
+    let mut i = 0usize;
+    while i < n {
+        if pad_comp[i] == start_c {
+            for s in access_states(board, grid, &blocked, pads[i]) {
+                if s < tree.len() {
+                    tree[s] = true;
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut count = 1usize;
+    while count < nc {
+        let mut best_c = usize::MAX;
+        let mut best_pad = usize::MAX;
+        let mut best_d = i128::MAX;
+        let mut ci = 0usize;
+        while ci < nc {
+            if !in_tree[ci] {
+                let mut pi_i = 0usize;
+                while pi_i < n {
+                    if pad_comp[pi_i] == ci {
+                        let pi = pad_center(board, pads[pi_i]);
+                        let mut pj_i = 0usize;
+                        while pj_i < n {
+                            if in_tree[pad_comp[pj_i]] {
+                                let pj = pad_center(board, pads[pj_i]);
+                                let d = dist_sq(pi, pj);
+                                if d < best_d {
+                                    best_d = d;
+                                    best_c = ci;
+                                    best_pad = pi_i;
+                                }
+                            }
+                            pj_i += 1;
+                        }
+                    }
+                    pi_i += 1;
+                }
+            }
+            ci += 1;
+        }
+        if best_c == usize::MAX {
+            break;
+        }
+        in_tree[best_c] = true;
+        count += 1;
+        let pi = pads[best_pad];
+        let starts = access_states(board, grid, &blocked, pi);
+        if starts.is_empty() {
+            board.route_failures.push(RouteFailure {
+                net: board.nets[net_idx].name.clone(),
+                pin: board.pads[pi].pin.clone(),
+                at: pad_center(board, pi),
+                span: board.pads[pi].span.clone(),
+            });
+            continue;
+        }
+        if !starts.iter().any(|s| tree[*s]) {
+            let goal_mask = tree.clone();
+            let goal = Goal::Mask(&goal_mask);
+            match astar(grid, &blocked, &starts, &goal, params.via_cost, &lc) {
+                Some(path) => {
+                    commit_path(board, grid, net_idx, width, &path, Some(pad_center(board, pi)), None, &mut tree);
+                }
+                None => {
+                    board.route_failures.push(RouteFailure {
+                        net: board.nets[net_idx].name.clone(),
+                        pin: board.pads[pi].pin.clone(),
+                        at: pad_center(board, pi),
+                        span: board.pads[pi].span.clone(),
+                    });
+                    continue;
+                }
+            }
+        }
+        // the whole component is now connected: add its pads' access states to the tree
+        let mut j = 0usize;
+        while j < n {
+            if pad_comp[j] == best_c {
+                for s in access_states(board, grid, &blocked, pads[j]) {
+                    if s < tree.len() {
+                        tree[s] = true;
+                    }
+                }
+            }
+            j += 1;
+        }
+    }
+}
+
+
+fn mark_component_cells(board: &Board, grid: &Grid, comp: &[usize], root: usize, tree: &mut [bool]) {
+    let mut i = 0usize;
+    while i < board.copper.len() {
+        if comp[i] != root {
+            i += 1;
+            continue;
+        }
+        let c = &board.copper[i];
+        match c.kind {
+            CopperKind::Trace(ti) => {
+                if let Some(t) = board.traces.get(ti) {
+                    if let Some(li) = grid.layer_idx(t.layer) {
+                        let r = t.width / 2 + GRID_NM / 2;
+                        let r2 = r as i128 * r as i128;
+                        let ix0 = ((t.a.x.min(t.b.x) - r) / GRID_NM).max(0) as usize;
+                        let ix1 = (((t.a.x.max(t.b.x) + r) / GRID_NM) as usize).min(grid.nx - 1);
+                        let iy0 = ((t.a.y.min(t.b.y) - r) / GRID_NM).max(0) as usize;
+                        let iy1 = (((t.a.y.max(t.b.y) + r) / GRID_NM) as usize).min(grid.ny - 1);
+                        let mut iy = iy0;
+                        while iy <= iy1 {
+                            let mut ix = ix0;
+                            while ix <= ix1 {
+                                let p = grid.cell(ix, iy);
+                                if point_seg_dist_sq(p, t.a, t.b) <= r2 {
+                                    let s = grid.idx(li, ix, iy);
+                                    if s < tree.len() {
+                                        tree[s] = true;
+                                    }
+                                }
+                                ix += 1;
+                            }
+                            iy += 1;
+                        }
+                    }
+                }
+            }
+            CopperKind::Via(vi) => {
+                if let Some(v) = board.vias.get(vi) {
+                    let r = v.dia / 2 + GRID_NM / 2;
+                    let r2 = r as i128 * r as i128;
+                    let ix0 = ((v.at.x - r) / GRID_NM).max(0) as usize;
+                    let ix1 = (((v.at.x + r) / GRID_NM) as usize).min(grid.nx - 1);
+                    let iy0 = ((v.at.y - r) / GRID_NM).max(0) as usize;
+                    let iy1 = (((v.at.y + r) / GRID_NM) as usize).min(grid.ny - 1);
+                    let mut iy = iy0;
+                    while iy <= iy1 {
+                        let mut ix = ix0;
+                        while ix <= ix1 {
+                            let p = grid.cell(ix, iy);
+                            if dist_sq(p, v.at) <= r2 {
+                                let mut l = 0usize;
+                                while l < grid.nl {
+                                    let s = grid.idx(l, ix, iy);
+                                    if s < tree.len() {
+                                        tree[s] = true;
+                                    }
+                                    l += 1;
+                                }
+                            }
+                            ix += 1;
+                        }
+                        iy += 1;
+                    }
+                }
+            }
+            CopperKind::Pad(pi) => {
+                if let Some(pad) = board.pads.get(pi) {
+                    let b = c.aabb;
+                    let ix0 = ((b.min_x - GRID_NM) / GRID_NM).max(0) as usize;
+                    let ix1 = (((b.max_x + GRID_NM) / GRID_NM) as usize).min(grid.nx - 1);
+                    let iy0 = ((b.min_y - GRID_NM) / GRID_NM).max(0) as usize;
+                    let iy1 = (((b.max_y + GRID_NM) / GRID_NM) as usize).min(grid.ny - 1);
+                    let mut iy = iy0;
+                    while iy <= iy1 {
+                        let mut ix = ix0;
+                        while ix <= ix1 {
+                            let p = grid.cell(ix, iy);
+                            if p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y {
+                                let mut l = 0usize;
+                                while l < grid.nl {
+                                    if (pad.layer_mask & grid.layers[l].bit()) != 0 {
+                                        let s = grid.idx(l, ix, iy);
+                                        if s < tree.len() {
+                                            tree[s] = true;
+                                        }
+                                    }
+                                    l += 1;
+                                }
+                            }
+                            ix += 1;
+                        }
+                        iy += 1;
+                    }
+                }
+            }
+            CopperKind::Pour(_) => {}
+        }
+        i += 1;
+    }
+}
+
+/// After pours are generated, connect any pour islands that still hold pads to
+/// the main pour component with an explicit trace (and vias when needed).
+pub fn stitch_pours(board: &mut Board, params: &RouterParams) {
+    let grid = Grid::new(board);
+    if grid.nx < 2 || grid.ny < 2 {
+        return;
+    }
+    let mut net_ids: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < board.nets.len() {
+        if board.nets[i].pour_layer.is_some() {
+            net_ids.push(i);
+        }
+        i += 1;
+    }
+    for ni in net_ids {
+        let mut guard = 0usize;
+        while guard < 8 {
+            guard += 1;
+            let comp = net_components(board, ni);
+            let pads = pad_indices_for_net(board, ni);
+            if pads.len() < 2 {
+                break;
+            }
+            let mut comps: Vec<usize> = Vec::new();
+            let mut counts: Vec<usize> = Vec::new();
+            let mut k = 0usize;
+            while k < pads.len() {
+                let r = comp[pads[k]];
+                let mut j = 0usize;
+                while j < comps.len() && comps[j] != r {
+                    j += 1;
+                }
+                if j == comps.len() {
+                    comps.push(r);
+                    counts.push(0);
+                }
+                counts[j] += 1;
+                k += 1;
+            }
+            if comps.len() <= 1 {
+                break;
+            }
+            if std::env::var("VB_DEBUG_STITCH").is_ok() {
+                eprintln!("stitch net {} comps {} counts {:?}", board.nets[ni].name, comps.len(), counts);
+            }
+            let mut main_k = 0usize;
+            let mut k = 1usize;
+            while k < comps.len() {
+                if counts[k] > counts[main_k] {
+                    main_k = k;
+                }
+                k += 1;
+            }
+            let main_root = comps[main_k];
+            let width = net_width(board, ni, params);
+            let blocked = build_blocked(board, &grid, ni, width);
+            let lc = layer_costs(board, &grid, ni, params);
+            let mut tree = vec![false; grid.total()];
+            mark_component_cells(board, &grid, &comp, main_root, &mut tree);
+            let mut routed = false;
+            let mut k = 0usize;
+            while k < comps.len() {
+                if k != main_k {
+                    let mut chosen = usize::MAX;
+                    let mut j = 0usize;
+                    while j < pads.len() {
+                        if comp[pads[j]] == comps[k] {
+                            chosen = pads[j];
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if chosen != usize::MAX {
+                        let starts = access_states(board, &grid, &blocked, chosen);
+                        if std::env::var("VB_DEBUG_STITCH").is_ok() {
+                            eprintln!("  try comp {} pad {} starts {}", k, chosen, starts.len());
+                        }
+                        if !starts.is_empty() {
+                            let goal_mask = tree.clone();
+                            let goal = Goal::Mask(&goal_mask);
+                            if let Some(path) = astar(&grid, &blocked, &starts, &goal, params.via_cost, &lc) {
+                                commit_path(board, &grid, ni, width, &path, Some(pad_center(board, chosen)), None, &mut tree);
+                                rebuild_copper(board);
+                                routed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                k += 1;
+            }
+            if !routed {
+                break;
+            }
+        }
+    }
+}
+
+/// Route every net on the board.  Deterministic order: power nets first (by
+/// current), then signal nets by pin count, pour nets last.
+pub fn route_board(board: &mut Board, params: &RouterParams) {
+    let grid = Grid::new(board);
+    if grid.nx < 2 || grid.ny < 2 {
+        return;
+    }
+    let mut order: Vec<usize> = (0..board.nets.len()).collect();
+    sort_by(&mut order, |&a, &b| {
+        let na = &board.nets[a];
+        let nb = &board.nets[b];
+        let pa = if na.pour_layer.is_some() { 2 } else if na.kind.is_power() { 0 } else { 1 };
+        let pb = if nb.pour_layer.is_some() { 2 } else if nb.kind.is_power() { 0 } else { 1 };
+        pa.cmp(&pb)
+            .then_with(|| nb.kind.max_current_ma().cmp(&na.kind.max_current_ma()))
+            .then_with(|| na.pins.len().cmp(&nb.pins.len()))
+            .then_with(|| na.name.cmp(&nb.name))
+    });
+    for &ni in &order {
+        route_net(board, &grid, ni, params);
+        rebuild_copper(board);
+    }
+    rebuild_copper(board);
+}

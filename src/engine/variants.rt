@@ -1,0 +1,143 @@
+//! Batch variant exploration with a Pareto frontier over board area, total
+//! trace length, via count, ampacity margin and clearance margin.
+
+use crate::json::{to_string_pretty, Json};
+use crate::pipeline::{compile_source, CompileOpts};
+
+#[derive(Clone, Debug)]
+pub struct VariantMetrics {
+    pub area_mm2: f64,
+    pub trace_len_mm: f64,
+    pub vias: i64,
+    pub ampacity_margin_pct: i64,
+    pub clearance_margin_um: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariantResult {
+    pub id: usize,
+    pub seed: u64,
+    pub ok: bool,
+    pub violations: usize,
+    pub via_cost: u32,
+    pub layer_bias_bottom: bool,
+    pub width_scale_pct: i64,
+    pub metrics: VariantMetrics,
+}
+
+fn xorshift(mut x: u64) -> u64 {
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    x
+}
+
+fn dominates(a: &VariantMetrics, b: &VariantMetrics) -> bool {
+    let le = a.area_mm2 <= b.area_mm2 + 1e-9 && a.trace_len_mm <= b.trace_len_mm + 1e-9 && a.vias <= b.vias;
+    let ge = a.ampacity_margin_pct >= b.ampacity_margin_pct && a.clearance_margin_um >= b.clearance_margin_um - 1e-9;
+    let strict = a.area_mm2 < b.area_mm2 - 1e-9
+        || a.trace_len_mm < b.trace_len_mm - 1e-9
+        || a.vias < b.vias
+        || a.ampacity_margin_pct > b.ampacity_margin_pct
+        || a.clearance_margin_um > b.clearance_margin_um + 1e-9;
+    le && ge && strict
+}
+
+pub fn explore_variants(source: &str, file: &str, base: &CompileOpts, count: usize, seed: u64) -> (String, Vec<VariantResult>) {
+    let n = count.max(1).min(64);
+    let mut results: Vec<VariantResult> = Vec::new();
+    let via_costs = [40u32, 60, 80, 110];
+    let width_scales = [100i64, 125];
+    let mut i = 0usize;
+    while i < n {
+        let mut st = xorshift(seed.wrapping_add((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        let via_cost = via_costs[(st % 4) as usize];
+        st = xorshift(st);
+        let layer_bias_bottom = (st & 1) == 1;
+        st = xorshift(st);
+        let width_scale_pct = width_scales[((st >> 3) % 2) as usize];
+        let mut opts = base.clone();
+        opts.router.via_cost = via_cost;
+        opts.router.layer_bias_bottom = layer_bias_bottom;
+        opts.router.width_scale_pct = width_scale_pct;
+        opts.router.seed = seed.wrapping_add(i as u64);
+        let res = compile_source(source, file, &opts);
+        let (ok, violations, metrics) = match &res.board {
+            Some(b) => {
+                let m = VariantMetrics {
+                    area_mm2: b.metrics.board_area_mm2_x100 as f64 / 100.0,
+                    trace_len_mm: b.metrics.total_trace_len_nm as f64 / 1_000_000.0,
+                    vias: b.metrics.vias as i64,
+                    ampacity_margin_pct: b.metrics.min_ampacity_margin_pct,
+                    clearance_margin_um: (b.metrics.min_clearance_nm - b.fab.min_clearance_nm) as f64 / 1000.0,
+                };
+                (res.report.ok, res.report.error_count(), m)
+            }
+            None => (
+                false,
+                res.report.error_count(),
+                VariantMetrics { area_mm2: 0.0, trace_len_mm: 0.0, vias: 0, ampacity_margin_pct: 0, clearance_margin_um: 0.0 },
+            ),
+        };
+        results.push(VariantResult { id: i, seed: opts.router.seed, ok, violations, via_cost, layer_bias_bottom, width_scale_pct, metrics });
+        i += 1;
+    }
+    // Pareto frontier among proved variants
+    let mut frontier: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < results.len() {
+        if results[i].ok {
+            let mut dominated = false;
+            let mut j = 0usize;
+            while j < results.len() {
+                if j != i && results[j].ok && dominates(&results[j].metrics, &results[i].metrics) {
+                    dominated = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !dominated {
+                frontier.push(i);
+            }
+        }
+        i += 1;
+    }
+    let proved = results.iter().filter(|r| r.ok).count();
+    let mut vjson: Vec<Json> = Vec::new();
+    for r in &results {
+        vjson.push(Json::obj(vec![
+            ("id", Json::i(r.id as i64)),
+            ("seed", Json::i(r.seed as i64)),
+            ("ok", Json::b(r.ok)),
+            ("violations", Json::i(r.violations as i64)),
+            ("via_cost", Json::i(r.via_cost as i64)),
+            ("layer_bias_bottom", Json::b(r.layer_bias_bottom)),
+            ("width_scale_pct", Json::i(r.width_scale_pct)),
+            (
+                "metrics",
+                Json::obj(vec![
+                    ("board_area_mm2", Json::n(r.metrics.area_mm2)),
+                    ("trace_length_mm", Json::n(r.metrics.trace_len_mm)),
+                    ("vias", Json::i(r.metrics.vias)),
+                    ("ampacity_margin_pct", Json::i(r.metrics.ampacity_margin_pct)),
+                    ("clearance_margin_um", Json::n(r.metrics.clearance_margin_um)),
+                ]),
+            ),
+        ]));
+    }
+    let root = Json::obj(vec![
+        ("ok", Json::b(proved > 0)),
+        ("count", Json::i(n as i64)),
+        ("proved", Json::i(proved as i64)),
+        ("frontier", Json::Arr(frontier.iter().map(|x| Json::i(*x as i64)).collect())),
+        ("objectives", Json::arr(vec![
+            Json::s("min: board_area_mm2"),
+            Json::s("min: trace_length_mm"),
+            Json::s("min: vias"),
+            Json::s("max: ampacity_margin_pct"),
+            Json::s("max: clearance_margin_um"),
+        ])),
+        ("variants", Json::Arr(vjson)),
+    ]);
+    (to_string_pretty(&root), results)
+}

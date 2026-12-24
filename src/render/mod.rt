@@ -1,0 +1,31 @@
+//! Zero-dependency deterministic PCB renderer: stroke font, SVG and PNG.
+
+pub mod font;
+pub mod svg;
+pub mod png;
+
+use crate::model::{Board, Side};
+
+#[derive(Clone, Debug)]
+pub struct RenderOpts {
+    pub width: u32,
+    pub height: u32,
+    pub theme: String,
+    pub side: Side,
+    pub show_courtyard: bool,
+    pub show_refdes: bool,
+}
+
+impl RenderOpts {
+    pub fn default_for(side: Side) -> RenderOpts {
+        RenderOpts { width: 1000, height: 700, theme: "green".to_string(), side, show_courtyard: true, show_refdes: true }
+    }
+}
+
+pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
+    svg::render_svg(board, opts)
+}
+
+pub fn render_png(board: &Board, opts: &RenderOpts) -> Vec<u8> {
+    png::render_png(board, opts)
+}

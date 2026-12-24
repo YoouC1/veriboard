@@ -1,0 +1,206 @@
+//! Theorem 3b: IPC-2221 current-carrying width lower bound in exact fixed point.
+//!
+//! IPC-2221 (external):  I = 0.048 * dT^0.44 * A^0.725   (A in mil^2, I in A)
+//! IPC-2221 (internal):  I = 0.024 * dT^0.44 * A^0.725
+//! Solving for the copper cross-section A and dividing by the copper thickness
+//! (1 oz = 1.378 mil) gives the minimum trace width.  Everything below is
+//! Q32.32 signed fixed point over i128: deterministic, portable and free of
+//! IEEE-754 rounding drift.  The result is rounded *up* to whole nanometres so
+//! the proof is conservative.
+
+pub const ONE: i128 = 1i128 << 32;
+
+#[inline]
+fn qmul(a: i128, b: i128) -> i128 {
+    (a * b) >> 32
+}
+
+#[inline]
+fn qdiv(a: i128, b: i128) -> i128 {
+    if b == 0 {
+        return 0;
+    }
+    (a << 32) / b
+}
+
+/// ln(2) in Q32.32, computed by the same atanh series (z = 1/3).
+fn ln2_fixed() -> i128 {
+    let z = ONE / 3;
+    let z2 = qmul(z, z);
+    let mut term = z;
+    let mut s = z;
+    let mut n: i128 = 3;
+    while n < 80 {
+        term = qmul(term, z2);
+        s += term / n;
+        n += 2;
+    }
+    2 * s
+}
+
+/// Natural logarithm in Q32.32 for positive x.
+pub fn ln_fixed(x: i128) -> i128
+    requires { x >= ONE / 2 && x <= 1024 * ONE }
+    ensures { result > -ONE && result < 8 * ONE }
+{
+    if x <= 0 {
+        return 0;
+    }
+    let ln2 = ln2_fixed();
+    let mut m = x;
+    let mut k: i128 = 0;
+    let mut guard = 0u32;
+    while m >= 2 * ONE
+        invariant { m > 0 }
+    {
+        m >>= 1;
+        k += 1;
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+    }
+    guard = 0;
+    while m < ONE
+        invariant { m > 0 }
+    {
+        m <<= 1;
+        k -= 1;
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+    }
+    let z = ((m - ONE) << 32) / (m + ONE);
+    let z2 = qmul(z, z);
+    let mut term = z;
+    let mut s = z;
+    let mut n: i128 = 3;
+    while n < 60 {
+        term = qmul(term, z2);
+        s += term / n;
+        n += 2;
+    }
+    2 * s + k * ln2
+}
+
+/// exp(x) in Q32.32.
+pub fn exp_fixed(x: i128) -> i128
+    requires { x >= -20 * ONE && x <= 20 * ONE }
+    ensures { result > 0 }
+{
+    let ln2 = ln2_fixed();
+    let k = (x + ln2 / 2) / ln2;
+    let r = x - k * ln2;
+    let mut term = ONE;
+    let mut s = ONE;
+    let mut n: i128 = 1;
+    while n < 40 {
+        term = qmul(term, r) / n;
+        s += term;
+        n += 1;
+    }
+    if k >= 0 {
+        if k > 40 {
+            s << 40
+        } else {
+            s << k
+        }
+    } else {
+        let sh = -k;
+        if sh > 40 {
+            1
+        } else {
+            s >> sh
+        }
+    }
+}
+
+/// base^exp in Q32.32.
+pub fn pow_fixed(base: i128, exp: i128) -> i128
+    requires { base >= ONE / 2 && base <= 1024 * ONE && exp >= 0 && exp <= 8 * ONE }
+    ensures { result > 0 }
+{
+    exp_fixed(qmul(exp, ln_fixed(base)))
+}
+
+/// Minimum external/internal trace width in nanometres for a declared current
+/// (`current_ma`), allowed temperature rise (`delta_t_c`), copper weight
+/// (`copper_oz_x100`, e.g. 100 = 1 oz) and layer kind.
+pub fn ipc2221_min_width_nm(current_ma: i64, delta_t_c: i64, copper_oz_x100: i64, internal: bool) -> i64
+    requires { current_ma > 0 && current_ma <= 100_000 }
+    requires { delta_t_c >= 1 && delta_t_c <= 100 }
+    requires { copper_oz_x100 >= 50 && copper_oz_x100 <= 600 }
+    ensures { result > 0 }
+{
+    if current_ma <= 0 || delta_t_c <= 0 || copper_oz_x100 <= 0 {
+        return 0;
+    }
+    // k = 0.048 external, 0.024 internal (Q32.32)
+    let k: i128 = if internal { 24_000 } else { 48_000 };
+    // k * ONE / 1000  -> 0.048 * 2^32 = 206158430; use exact integer ratio
+    let kq: i128 = k * ONE / 1_000_000;
+    let i_amps: i128 = (current_ma as i128) * ONE / 1000;
+    let dt: i128 = (delta_t_c as i128) * ONE;
+    let dt_pow = pow_fixed(dt, 44 * ONE / 100);
+    let denom = qmul(kq, dt_pow);
+    if denom <= 0 {
+        return 0;
+    }
+    let ratio = qdiv(i_amps, denom);
+    if ratio <= 0 {
+        return 0;
+    }
+    // A = ratio^(1/0.725), 1/0.725 = 1.3793103448...
+    let inv_exp: i128 = 1_379_310_345i128 * ONE / 1_000_000_000i128;
+    let area = pow_fixed(ratio, inv_exp);
+    // copper thickness in mil: 1.378 mil per oz
+    let thickness: i128 = (copper_oz_x100 as i128) * 1378 * ONE / 100_000;
+    if thickness <= 0 {
+        return 0;
+    }
+    let width_mils = qdiv(area, thickness);
+    // 1 mil = 25 400 nm, round up
+    let width_nm = (width_mils * 25_400 + ONE - 1) / ONE;
+    if width_nm <= 0 {
+        1
+    } else if width_nm > i64::MAX as i128 {
+        i64::MAX
+    } else {
+        width_nm as i64
+    }
+}
+
+/// Monotonicity: a larger current never needs a narrower trace.
+pub fn ipc2221_monotonic_proved(i1_ma: i64, i2_ma: i64, delta_t_c: i64, copper_oz_x100: i64, internal: bool) -> bool
+    requires { i1_ma > 0 && i2_ma > 0 && i1_ma <= 100_000 && i2_ma <= 100_000 }
+    requires { delta_t_c >= 1 && delta_t_c <= 100 && copper_oz_x100 >= 50 && copper_oz_x100 <= 600 }
+    ensures { result == (i1_ma <= i2_ma) }
+{
+    if i1_ma > i2_ma {
+        return false;
+    }
+    let w1 = ipc2221_min_width_nm(i1_ma, delta_t_c, copper_oz_x100, internal);
+    let w2 = ipc2221_min_width_nm(i2_ma, delta_t_c, copper_oz_x100, internal);
+    w1 <= w2
+}
+
+/// Theorem 3b check: a trace of `width_nm` on `internal` layer carries `current_ma`.
+pub fn ampacity_ok(width_nm: i64, current_ma: i64, delta_t_c: i64, copper_oz_x100: i64, internal: bool) -> bool
+    requires { width_nm > 0 && current_ma > 0 }
+    ensures { result == (width_nm >= ipc2221_min_width_nm(current_ma, delta_t_c, copper_oz_x100, internal)) }
+{
+    if width_nm <= 0 || current_ma <= 0 {
+        return false;
+    }
+    width_nm >= ipc2221_min_width_nm(current_ma, delta_t_c, copper_oz_x100, internal)
+}
+
+/// Verification target: IPC-2221 minimum width is positive and monotonic in current.
+pub fn ipc2221_min_width_nm_proved(current_ma: i64, delta_t_c: i64, copper_oz_x100: i64, internal: bool) -> i64
+    requires { current_ma > 0 && current_ma <= 100_000 && delta_t_c >= 1 && delta_t_c <= 100 && copper_oz_x100 >= 50 && copper_oz_x100 <= 600 }
+    ensures { result > 0 }
+    ensures { current_ma <= 100_000 ==> result <= ipc2221_min_width_nm(100_000, delta_t_c, copper_oz_x100, internal) }
+{
+    ipc2221_min_width_nm(current_ma, delta_t_c, copper_oz_x100, internal)
+}

@@ -1,0 +1,283 @@
+//! Deterministic kernel self-check (`veriboard prove`).
+//!
+//! On the rustc track the AnTT contracts are not machine-proved; this module
+//! exercises every `*_proved` target with exhaustive small-domain checks and a
+//! fixed-seed pseudo-random sweep, so a regression in the kernel fails the
+//! build.  The same properties are the obligations shipped to Linux Rattle.
+
+use super::dfm::*;
+use super::dsu::*;
+use super::geom::*;
+use super::grid::*;
+use super::ipc2221::*;
+use super::sweep::*;
+
+pub struct KernelReport {
+    pub checks: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub failures: Vec<String>,
+}
+
+impl KernelReport {
+    fn new() -> KernelReport {
+        KernelReport { checks: 0, passed: 0, failed: 0, failures: Vec::new() }
+    }
+    fn check(&mut self, ok: bool, name: &str) {
+        self.checks += 1;
+        if ok {
+            self.passed += 1;
+        } else {
+            self.failed += 1;
+            if self.failures.len() < 32 {
+                self.failures.push(name.to_string());
+            }
+        }
+    }
+}
+
+struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng { state: seed ^ 0x9E37_79B9_7F4A_7C15 }
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+    fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        if hi <= lo {
+            return lo;
+        }
+        let span = (hi - lo) as u64 + 1;
+        lo + (self.next() % span) as i64
+    }
+}
+
+fn rand_point(r: &mut Rng, lim: i64) -> Point {
+    Point { x: r.range(-lim, lim), y: r.range(-lim, lim) }
+}
+
+fn rand_shape(r: &mut Rng, lim: i64) -> Shape {
+    let k = r.next() % 4;
+    match k {
+        0 => Shape::Circle { c: rand_point(r, lim), r: r.range(0, lim / 4) },
+        1 => Shape::Capsule { a: rand_point(r, lim), b: rand_point(r, lim), r: r.range(0, lim / 4) },
+        2 => Shape::Rect {
+            c: rand_point(r, lim),
+            hw: r.range(0, lim / 4),
+            hh: r.range(0, lim / 4),
+            r: r.range(0, lim / 8),
+        },
+        _ => {
+            let cx = r.range(-lim, lim);
+            let cy = r.range(-lim, lim);
+            let hw = r.range(1, lim / 4);
+            let hh = r.range(1, lim / 4);
+            Shape::Poly {
+                pts: vec![
+                    Point { x: cx - hw, y: cy - hh },
+                    Point { x: cx + hw, y: cy - hh },
+                    Point { x: cx + hw, y: cy + hh },
+                    Point { x: cx - hw, y: cy + hh },
+                ],
+            }
+        }
+    }
+}
+
+pub fn run_selfcheck() -> KernelReport {
+    let mut rep = KernelReport::new();
+    let mut rng = Rng::new(0x5EED_2026_1224);
+
+    // 1. isqrt bounds
+    let mut n: u128 = 0;
+    while n < 4000 {
+        let r = isqrt_u128(n);
+        rep.check(r * r <= n && (r + 1) * (r + 1) > n, "isqrt_small");
+        n += 1;
+    }
+    let mut i = 0;
+    while i < 2000 {
+        let v = (rng.next() as u128) % (1u128 << 100);
+        let r = isqrt_u128(v);
+        rep.check(r * r <= v && (r + 1) * (r + 1) > v, "isqrt_random");
+        i += 1;
+    }
+
+    // 2. point-segment distance
+    let mut i = 0;
+    while i < 4000 {
+        let p = rand_point(&mut rng, 100_000);
+        let a = rand_point(&mut rng, 100_000);
+        let b = rand_point(&mut rng, 100_000);
+        let d1 = point_seg_dist_sq(p, a, b);
+        let d2 = point_seg_dist_sq(p, b, a);
+        rep.check(d1 == d2, "point_seg_symmetry");
+        rep.check(d1 >= 0, "point_seg_nonneg");
+        rep.check(d1 <= dist_sq(p, a) && d1 <= dist_sq(p, b), "point_seg_endpoint_bound");
+        i += 1;
+    }
+
+    // 3. segment-segment distance
+    let mut i = 0;
+    while i < 4000 {
+        let a = rand_point(&mut rng, 100_000);
+        let b = rand_point(&mut rng, 100_000);
+        let c = rand_point(&mut rng, 100_000);
+        let d = rand_point(&mut rng, 100_000);
+        let d1 = seg_seg_dist_sq(a, b, c, d);
+        let d2 = seg_seg_dist_sq(c, d, a, b);
+        rep.check(d1 == d2, "seg_seg_symmetry");
+        rep.check((d1 == 0) == segments_intersect(a, b, c, d), "seg_seg_zero_iff_intersect");
+        rep.check(d1 <= point_seg_dist_sq(a, c, d), "seg_seg_bound_a");
+        rep.check(d1 <= point_seg_dist_sq(c, a, b), "seg_seg_bound_c");
+        i += 1;
+    }
+
+    // 4. point in polygon
+    let sq = vec![pt(0, 0), pt(100, 0), pt(100, 100), pt(0, 100)];
+    rep.check(point_in_poly(pt(50, 50), &sq), "pip_inside");
+    rep.check(!point_in_poly(pt(150, 50), &sq), "pip_outside");
+    rep.check(point_in_poly(pt(0, 50), &sq), "pip_boundary");
+    rep.check(point_in_poly(pt(100, 100), &sq), "pip_corner");
+    rep.check(!point_in_poly(pt(-1, 50), &sq), "pip_outside_left");
+
+    // 5. shape clearance predicate == actual distance predicate
+    let mut i = 0;
+    while i < 3000 {
+        let a = rand_shape(&mut rng, 50_000);
+        let b = rand_shape(&mut rng, 50_000);
+        let dmin = rng.range(0, 20_000);
+        let ok = shape_clearance_ok(&a, &b, dmin);
+        let actual = shape_actual_dist_nm(&a, &b);
+        rep.check(ok == (actual >= dmin), "clearance_iff_actual");
+        rep.check(shape_clearance_ok(&a, &b, dmin) == shape_clearance_ok(&b, &a, dmin), "clearance_symmetry");
+        let inter = shape_intersects(&a, &b);
+        rep.check(inter == (actual == 0), "intersects_iff_zero");
+        i += 1;
+    }
+
+    // 6. sweep-line == brute force
+    let mut trial = 0;
+    while trial < 40 {
+        let n = 1 + (rng.next() % 60) as usize;
+        let mut boxes: Vec<Aabb> = Vec::with_capacity(n);
+        let mut k = 0;
+        while k < n {
+            let x = rng.range(-1000, 1000);
+            let y = rng.range(-1000, 1000);
+            let w = rng.range(0, 300);
+            let h = rng.range(0, 300);
+            boxes.push(Aabb { min_x: x, min_y: y, max_x: x + w, max_y: y + h });
+            k += 1;
+        }
+        let fast = sweep_pairs(&boxes);
+        let slow = sweep_pairs_reference(&boxes);
+        rep.check(fast == slow, "sweep_matches_reference");
+        trial += 1;
+    }
+
+    // 7. DSU == BFS connectivity
+    let mut trial = 0;
+    while trial < 30 {
+        let n = 2 + (rng.next() % 40) as usize;
+        let mut dsu = Dsu::new(n);
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut e = 0;
+        while e < n * 2 {
+            let a = (rng.next() % n as u64) as usize;
+            let b = (rng.next() % n as u64) as usize;
+            dsu.union(a, b);
+            adj[a].push(b);
+            adj[b].push(a);
+            e += 1;
+        }
+        let mut q = 0;
+        while q < 20 {
+            let a = (rng.next() % n as u64) as usize;
+            let b = (rng.next() % n as u64) as usize;
+            // BFS
+            let mut seen = vec![false; n];
+            let mut stack = vec![a];
+            seen[a] = true;
+            while let Some(x) = stack.pop() {
+                for &y in &adj[x] {
+                    if !seen[y] {
+                        seen[y] = true;
+                        stack.push(y);
+                    }
+                }
+            }
+            rep.check(dsu.connected(a, b) == seen[b], "dsu_matches_bfs");
+            q += 1;
+        }
+        trial += 1;
+    }
+
+    // 8. IPC-2221
+    let w1a = ipc2221_min_width_nm(1000, 10, 100, false);
+    rep.check(w1a >= 290_000 && w1a <= 320_000, "ipc_1a_ext_known");
+    let w3a = ipc2221_min_width_nm(3000, 10, 100, false);
+    rep.check(w3a >= 1_300_000 && w3a <= 1_450_000, "ipc_3a_ext_known");
+    let w3a_int = ipc2221_min_width_nm(3000, 10, 100, true);
+    rep.check(w3a_int > w3a, "ipc_internal_wider");
+    let mut cur = 100i64;
+    let mut prev = 0i64;
+    while cur <= 5000 {
+        let w = ipc2221_min_width_nm(cur, 10, 100, false);
+        rep.check(w >= prev, "ipc_monotonic");
+        rep.check(ipc2221_monotonic_proved(cur, cur + 100, 10, 100, false), "ipc_monotonic_proved");
+        prev = w;
+        cur += 100;
+    }
+    rep.check(ampacity_ok(w3a, 3000, 10, 100, false), "ampacity_ok_3a");
+    rep.check(!ampacity_ok(w3a / 2, 3000, 10, 100, false), "ampacity_reject_half");
+
+    // 9. DFM predicates
+    rep.check(annular_ring_ok(600_000, 300_000, 130_000), "annular_ok");
+    rep.check(!annular_ring_ok(500_000, 300_000, 130_000), "annular_reject");
+    rep.check(edge_clearance_ok(Aabb { min_x: 300_000, min_y: 300_000, max_x: 9_700_000, max_y: 9_700_000 }, 10_000_000, 10_000_000, 300_000), "edge_ok");
+    rep.check(!edge_clearance_ok(Aabb { min_x: 299_999, min_y: 300_000, max_x: 9_700_000, max_y: 9_700_000 }, 10_000_000, 10_000_000, 300_000), "edge_reject");
+    rep.check(hole_spacing_ok(pt(0, 0), 300_000, pt(1_000_000, 0), 300_000, 250_000), "hole_spacing_ok");
+    rep.check(!hole_spacing_ok(pt(0, 0), 300_000, pt(500_000, 0), 300_000, 250_000), "hole_spacing_reject");
+
+    // 10. rotation group
+    let p = pt(123_456, -78_901);
+    rep.check(rotate_point(rotate_point(rotate_point(rotate_point(p, 90), 90), 90), 90) == p, "rotate_4_identity");
+    rep.check(rotate_point(rotate_point(p, 90), 270) == p, "rotate_inverse");
+    let s = Shape::Capsule { a: pt(0, 0), b: pt(1000, 0), r: 100 };
+    let sr = shape_rotate(&s, 90);
+    rep.check(shape_actual_dist_nm(&s, &sr) == 0, "rotate_preserves_overlap");
+
+    // 11. exercise every *_proved verification target (Track B entry points)
+    rep.check(isqrt_u128_proved(1_000_000) == 1000, "proved_isqrt");
+    rep.check(um_to_nm_proved(250) == 250_000, "proved_um_to_nm");
+    rep.check(point_seg_dist_sq_proved(pt(0, 10), pt(-10, 0), pt(10, 0)) == 100, "proved_point_seg");
+    rep.check(seg_seg_dist_sq_proved(pt(0, 0), pt(10, 0), pt(5, -5), pt(5, 5)) == 0, "proved_seg_seg");
+    rep.check(point_in_poly_proved(pt(5, 5), &sq), "proved_pip");
+    let sa = Shape::Circle { c: pt(0, 0), r: 100 };
+    let sb = Shape::Circle { c: pt(500, 0), r: 100 };
+    rep.check(shape_clearance_ok_proved(&sa, &sb, 300), "proved_clearance");
+    rep.check(!shape_intersects_proved(&sa, &sb), "proved_intersects");
+    rep.check(poly_poly_dist_sq_proved(&sq, &sq) == 0, "proved_poly_poly");
+    rep.check(rotate_point_proved(pt(3, 4), 90) == pt(-4, 3), "proved_rotate");
+    let boxes = [Aabb { min_x: 0, min_y: 0, max_x: 10, max_y: 10 }, Aabb { min_x: 5, min_y: 5, max_x: 15, max_y: 15 }];
+    rep.check(sweep_pairs_proved(&boxes) == vec![(0usize, 1usize)], "proved_sweep");
+    let mut dsu = Dsu::new(4);
+    rep.check(dsu_union_proved(&mut dsu, 0, 2), "proved_dsu_union");
+    rep.check(dsu_find_proved(&mut dsu, 2) == 0, "proved_dsu_find");
+    rep.check(ipc2221_min_width_nm_proved(1000, 10, 100, false) == w1a, "proved_ipc");
+    rep.check(annular_ring_ok_proved(600_000, 300_000, 130_000), "proved_annular");
+    rep.check(edge_clearance_ok_proved(Aabb { min_x: 300_000, min_y: 300_000, max_x: 9_700_000, max_y: 9_700_000 }, 10_000_000, 10_000_000, 300_000), "proved_edge");
+    rep.check(hole_spacing_ok_proved(pt(0, 0), 300_000, pt(1_000_000, 0), 300_000, 250_000), "proved_hole_spacing");
+
+    rep
+}
